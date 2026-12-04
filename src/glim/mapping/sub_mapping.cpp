@@ -242,12 +242,15 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
     }
   }
 
-  bool insert_as_keyframe = keyframes.empty();
-  if (!insert_as_keyframe && odom_frame->frame && odom_frame->frame->size() > params.keyframe_update_min_points) {
+  const size_t num_points = odom_frame->frame ? odom_frame->frame->size() : 0;
+  bool insert_as_keyframe = false;
+  if (keyframes.empty()) {
+    insert_as_keyframe = num_points > 0;
+  } else if (num_points > params.keyframe_update_min_points) {
     // Overlap-based keyframe update
     if (params.keyframe_update_strategy == "OVERLAP") {
-      if (keyframes.back()->voxelmaps.empty() || odom_frame->frame->size() < 10) {
-        logger->warn("voxelmap or odom_frame is empty!! (voxelmap={} odom_frame={})", keyframes.back()->voxelmaps.size(), odom_frame->frame->size());
+      if (keyframes.back()->voxelmaps.empty() || num_points < 10) {
+        logger->warn("voxelmap or odom_frame is empty!! (voxelmap={} odom_frame={})", keyframes.back()->voxelmaps.size(), num_points);
       } else {
         const double overlap =
           gtsam_points::overlap_auto(keyframes.back()->voxelmaps.back(), odom_frame->frame, keyframes.back()->T_world_sensor().inverse() * odom_frame->T_world_sensor());
@@ -420,7 +423,7 @@ void SubMapping::insert_keyframe(const int current, const EstimationFrame::Const
 
 SubMap::Ptr SubMapping::create_submap(bool force_create) const {
   logger->debug("|keyframes|={}", keyframes.size());
-  if (keyframes.size() < params.max_num_keyframes && !force_create) {
+  if (keyframes.empty() || (!force_create && keyframes.size() < params.max_num_keyframes)) {
     return nullptr;
   }
 
