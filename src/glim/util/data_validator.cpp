@@ -87,7 +87,11 @@ void DataValidator::points_callback(const double stamp, const std::shared_ptr<Ra
 
   time_keeper->process(raw_points);
 
-  spdlog::debug("points size={} stamp={:.6f} times={:.3f}~{:.3f}", raw_points->size(), raw_points->stamp, raw_points->times[0], raw_points->times[raw_points->size() - 1]);
+  if (raw_points->times.empty()) {
+    spdlog::debug("points size={} stamp={:.6f}", raw_points->size(), raw_points->stamp);
+  } else {
+    spdlog::debug("points size={} stamp={:.6f} times={:.3f}~{:.3f}", raw_points->size(), raw_points->stamp, raw_points->times.front(), raw_points->times.back());
+  }
 
   if (std::any_of(raw_points->times.begin(), raw_points->times.end(), [](double t) { return t < 0.0; })) {
     spdlog::warn("A negative per-point timestamp found!! (t={:.6f})", *std::min_element(raw_points->times.begin(), raw_points->times.end()));

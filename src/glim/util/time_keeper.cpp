@@ -57,17 +57,17 @@ bool TimeKeeper::validate_imu_stamp(const double imu_stamp) {
 }
 
 bool TimeKeeper::process(const glim::RawPoints::Ptr& points) {
-  replace_points_stamp(points);
+  if (points->size()) replace_points_stamp(points);
 
   if (points->points.size() != points->times.size()) {
     // Here must not be reached
     spdlog::error("inconsistent # of points and # of timestamps found after time conversion!! |points|={} |times|={}", points->points.size(), points->times.size());
   }
-  if (points->times.front() < 0.0 || points->times.back() < 0.0) {
+  if (!points->times.empty() && (points->times.front() < 0.0 || points->times.back() < 0.0)) {
     // Here must not be reached
     spdlog::error("negative per-point timestamp is found after time conversion!! front={:.6f} back={:.6f}", points->times.front(), points->times.back());
   }
-  if (points->times.front() > 1.0 || points->times.back() > 1.0) {
+  if (!points->times.empty() && (points->times.front() > 1.0 || points->times.back() > 1.0)) {
     // Here must not be reached
     spdlog::error("large per-point timestamp is found after time conversion!! front={:.6f} back={:.6f}", points->times.front(), points->times.back());
   }

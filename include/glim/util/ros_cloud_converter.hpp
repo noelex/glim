@@ -63,6 +63,9 @@ Eigen::Vector4d get_vec4(const void* x, const void* y, const void* z) {
 
 static RawPoints::Ptr extract_raw_points(const PointCloud2& points_msg, const std::string& intensity_channel, const std::string& ring_channel) {
   int num_points = points_msg.width * points_msg.height;
+  auto raw_points = std::make_shared<RawPoints>();
+  raw_points->stamp = to_sec(points_msg.header.stamp);
+  if (num_points == 0) return raw_points;
 
   int x_type = 0;
   int y_type = 0;
@@ -111,8 +114,6 @@ static RawPoints::Ptr extract_raw_points(const PointCloud2& points_msg, const st
     spdlog::warn("unsupported points type");
     return nullptr;
   }
-
-  auto raw_points = std::make_shared<RawPoints>();
 
   raw_points->points.resize(num_points);
 
@@ -227,7 +228,6 @@ static RawPoints::Ptr extract_raw_points(const PointCloud2& points_msg, const st
     }
   }
 
-  raw_points->stamp = to_sec(points_msg.header.stamp);
   return raw_points;
 }
 

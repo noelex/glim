@@ -74,6 +74,12 @@ CloudPreprocessor::~CloudPreprocessor() {}
 
 PreprocessedFrame::Ptr CloudPreprocessor::preprocess(const RawPoints::ConstPtr& raw_points) {
   PreprocessCallbacks::on_raw_points_received(raw_points);
+  if (raw_points->points.empty()) {
+    auto frame = std::make_shared<PreprocessedFrame>();
+    frame->stamp = frame->scan_end_time = raw_points->stamp;
+    frame->k_neighbors = params.k_correspondences;
+    return frame;
+  }
   if (gtsam_points::is_omp_default() || params.num_threads == 1 || !tbb_task_arena) {
     return preprocess_impl(raw_points);
   }
@@ -162,7 +168,7 @@ PreprocessedFrame::Ptr CloudPreprocessor::preprocess_impl(const RawPoints::Const
   }
 
   // Outlier removal
-  if (params.enable_outlier_removal) {
+  if (params.enable_outlier_removal && frame->size()) {
     frame = gtsam_points::remove_outliers(frame, params.outlier_removal_k, params.outlier_std_mul_factor, params.num_threads);
   }
 
@@ -180,7 +186,7 @@ PreprocessedFrame::Ptr CloudPreprocessor::preprocess_impl(const RawPoints::Const
   }
 
   preprocessed->k_neighbors = params.k_correspondences;
-  preprocessed->neighbors = find_neighbors(frame->points, frame->size(), params.k_correspondences);
+  if (frame->size()) preprocessed->neighbors = find_neighbors(frame->points, frame->size(), params.k_correspondences);
 
   spdlog::trace("preprocessed: {} -> {} points", raw_points->size(), preprocessed->size());
 
