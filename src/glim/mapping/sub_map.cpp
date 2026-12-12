@@ -1,6 +1,8 @@
 #include <glim/mapping/sub_map.hpp>
 
 #include <fstream>
+#include <iomanip>
+#include <limits>
 #include <Eigen/Eigen>
 #include <spdlog/spdlog.h>
 #include <boost/format.hpp>
@@ -10,6 +12,16 @@
 #include <gtsam_points/util/covariance_estimation.hpp>
 
 namespace glim {
+
+SubMap::EndpointVelocities SubMap::endpoint_velocities_in_origin() const {
+  if (local_endpoint_velocities) {
+    return *local_endpoint_velocities;
+  }
+
+  // The center frame and the endpoint velocities share the submapping world frame.
+  const Eigen::Matrix3d R_origin_world = origin_frame()->T_world_sensor().linear().transpose();
+  return {R_origin_world * frames.front()->v_world_imu, R_origin_world * frames.back()->v_world_imu};
+}
 
 void SubMap::drop_frame_points() {
   for (auto& frame : frames) {
@@ -44,6 +56,12 @@ void SubMap::save(const std::string& path) const {
     ofs << "T_odom_lidar: " << std::endl << odom_frames[i]->T_world_lidar.matrix() << std::endl;
     ofs << "T_world_lidar: " << std::endl << frames[i]->T_world_lidar.matrix() << std::endl;
     ofs << "v_world_imu: " << frames[i]->v_world_imu.transpose() << std::endl;
+  }
+
+  if (local_endpoint_velocities) {
+    const auto& [left, right] = *local_endpoint_velocities;
+    ofs << "endpoint_velocities_in_origin: " << std::setprecision(std::numeric_limits<double>::max_digits10) << left.transpose() << " " << right.transpose()
+        << std::endl;
   }
 
   std::ofstream ofs_imu_rate(path + "/imu_rate.txt");
@@ -137,6 +155,16 @@ SubMap::Ptr SubMap::load(const std::string& path) {
 
     submap->frames.push_back(frame);
     submap->odom_frames.push_back(odom_frame);
+  }
+
+  if (ifs >> token && token == "endpoint_velocities_in_origin:") {
+    const auto left = read_matrix<3, 1>(ifs);
+    const auto right = read_matrix<3, 1>(ifs);
+    if (ifs && left.allFinite() && right.allFinite()) {
+      submap->local_endpoint_velocities = EndpointVelocities{left, right};
+    } else {
+      spdlog::warn("invalid local endpoint velocities in {}/data.txt", path);
+    }
   }
 
   auto frame = gtsam_points::PointCloudCPU::load(path);

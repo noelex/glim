@@ -142,6 +142,7 @@ SubMap::Ptr SubMappingPassthrough::create_submap(bool force_create) const {
 
   submap->odom_frames = odom_frames;
   submap->frames = odom_frames;
+  submap->local_endpoint_velocities = submap->endpoint_velocities_in_origin();
 
   auto merged = voxelmap->voxel_data();
   submap->frame = gtsam_points::transform(merged, submap->T_world_origin.inverse());

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -18,6 +19,11 @@ public:
   using Ptr = std::shared_ptr<SubMap>;
   using ConstPtr = std::shared_ptr<const SubMap>;
 
+  struct EndpointVelocities {
+    Eigen::Vector3d left;
+    Eigen::Vector3d right;
+  };
+
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
   SubMap() : id(-1), session_id(0) {}
@@ -32,6 +38,9 @@ public:
 
   /// @brief Get the origin odometry frame
   EstimationFrame::ConstPtr origin_odom_frame() const { return odom_frames[frames.size() / 2]; }
+
+  /// @brief Get the endpoint velocities expressed in the submap's local frame.
+  EndpointVelocities endpoint_velocities_in_origin() const;
 
   /**
    * @brief Get the custom data and cast it to the specified type.
@@ -92,6 +101,8 @@ public:
   std::vector<EstimationFrame::ConstPtr> odom_frames;  ///< Original odometry frames
 
   std::unordered_map<std::string, std::shared_ptr<void>> custom_data;  ///< User-defined custom data
+
+  std::optional<EndpointVelocities> local_endpoint_velocities;
 };
 
 }  // namespace  glim

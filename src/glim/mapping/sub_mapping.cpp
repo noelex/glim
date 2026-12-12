@@ -479,6 +479,7 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
 
     submap->frames[i] = frame;
   }
+  submap->local_endpoint_velocities = submap->endpoint_velocities_in_origin();
 
   logger->debug("merge frames");
   std::vector<gtsam_points::PointCloud::ConstPtr> keyframes_to_merge(keyframes.size());

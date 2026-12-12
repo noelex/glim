@@ -174,19 +174,16 @@ void GlobalMapping::insert_submap(const SubMap::Ptr& submap) {
       logger->warn("odom frames are not estimated in the IMU frame while global mapping requires IMU estimation");
     }
 
-    // Local velocities
     const gtsam::imuBias::ConstantBias imu_biasL(submap->frames.front()->imu_bias);
     const gtsam::imuBias::ConstantBias imu_biasR(submap->frames.back()->imu_bias);
-
-    const Eigen::Vector3d v_origin_imuL = submap->T_world_origin.linear().inverse() * submap->frames.front()->v_world_imu;
-    const Eigen::Vector3d v_origin_imuR = submap->T_world_origin.linear().inverse() * submap->frames.back()->v_world_imu;
+    const auto [v_origin_imuL, v_origin_imuR] = submap->endpoint_velocities_in_origin();
 
     const auto prior_noise3 = gtsam::noiseModel::Isotropic::Precision(3, 1e6);
     const auto prior_noise6 = gtsam::noiseModel::Isotropic::Precision(6, 1e6);
 
     if (current > 0) {
       new_values->insert(E(current * 2), gtsam::Pose3((submap->T_world_origin * submap->T_origin_endpoint_L).matrix()));
-      new_values->insert(V(current * 2), (submap->T_world_origin.linear() * v_origin_imuL).eval());
+      new_values->insert(V(current * 2), current_T_world_submap.rotation().rotate(v_origin_imuL));
       new_values->insert(B(current * 2), imu_biasL);
 
       new_factors->emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(X(current), E(current * 2), gtsam::Pose3(submap->T_origin_endpoint_L.matrix()), prior_noise6);
@@ -196,7 +193,7 @@ void GlobalMapping::insert_submap(const SubMap::Ptr& submap) {
     }
 
     new_values->insert(E(current * 2 + 1), gtsam::Pose3((submap->T_world_origin * submap->T_origin_endpoint_R).matrix()));
-    new_values->insert(V(current * 2 + 1), (submap->T_world_origin.linear() * v_origin_imuR).eval());
+    new_values->insert(V(current * 2 + 1), current_T_world_submap.rotation().rotate(v_origin_imuR));
     new_values->insert(B(current * 2 + 1), imu_biasR);
 
     new_factors->emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(X(current), E(current * 2 + 1), gtsam::Pose3(submap->T_origin_endpoint_R.matrix()), prior_noise6);
@@ -1257,9 +1254,12 @@ std::pair<gtsam::NonlinearFactorGraph, gtsam::Values> GlobalMapping::recover_gra
       continue;
     }
 
-    if (!values.exists(X(i))) {
+    const auto& submap = submaps[i];
+    const bool has_origin_pose = values.exists(X(i));
+    const auto T_world_origin = has_origin_pose ? values.at<gtsam::Pose3>(X(i)) : gtsam::Pose3(submap->T_world_origin.matrix());
+    if (!has_origin_pose) {
       logger->warn("X{} is missing", i);
-      new_values.insert(X(i), gtsam::Pose3(submaps[i]->T_world_origin.matrix()));
+      new_values.insert(X(i), T_world_origin);
     }
 
     const bool has_active_next = i + 1 < submaps.size() && !is_pruned(i + 1) && submaps[i]->session_id == submaps[i + 1]->session_id;
@@ -1274,21 +1274,19 @@ std::pair<gtsam::NonlinearFactorGraph, gtsam::Values> GlobalMapping::recover_gra
       continue;
     }
 
-    const auto submap = submaps[i];
     const gtsam::imuBias::ConstantBias imu_biasL(submap->frames.front()->imu_bias);
     const gtsam::imuBias::ConstantBias imu_biasR(submap->frames.back()->imu_bias);
-    const Eigen::Vector3d v_origin_imuL = submap->T_world_origin.linear().inverse() * submap->frames.front()->v_world_imu;
-    const Eigen::Vector3d v_origin_imuR = submap->T_world_origin.linear().inverse() * submap->frames.back()->v_world_imu;
+    const auto [v_origin_imuL, v_origin_imuR] = submap->endpoint_velocities_in_origin();
 
     const bool has_previous_in_session = i > 0 && submaps[i - 1]->session_id == submap->session_id;
     if (has_previous_in_session) {
       if (!values.exists(E(i * 2))) {
         logger->warn("E{} is missing", i * 2);
-        new_values.insert(E(i * 2), gtsam::Pose3((submap->T_world_origin * submap->T_origin_endpoint_L).matrix()));
+        new_values.insert(E(i * 2), T_world_origin * gtsam::Pose3(submap->T_origin_endpoint_L.matrix()));
       }
       if (!values.exists(V(i * 2))) {
         logger->warn("V{} is missing", i * 2);
-        new_values.insert(V(i * 2), (submap->T_world_origin.linear() * v_origin_imuL).eval());
+        new_values.insert(V(i * 2), T_world_origin.rotation().rotate(v_origin_imuL));
       }
       if (!values.exists(B(i * 2))) {
         logger->warn("B{} is missing", i * 2);
@@ -1316,11 +1314,11 @@ std::pair<gtsam::NonlinearFactorGraph, gtsam::Values> GlobalMapping::recover_gra
 
     if (!values.exists(E(i * 2 + 1))) {
       logger->warn("E{} is missing", i * 2 + 1);
-      new_values.insert(E(i * 2 + 1), gtsam::Pose3((submap->T_world_origin * submap->T_origin_endpoint_R).matrix()));
+      new_values.insert(E(i * 2 + 1), T_world_origin * gtsam::Pose3(submap->T_origin_endpoint_R.matrix()));
     }
     if (!values.exists(V(i * 2 + 1))) {
       logger->warn("V{} is missing", i * 2 + 1);
-      new_values.insert(V(i * 2 + 1), (submap->T_world_origin.linear() * v_origin_imuR).eval());
+      new_values.insert(V(i * 2 + 1), T_world_origin.rotation().rotate(v_origin_imuR));
     }
     if (!values.exists(B(i * 2 + 1))) {
       logger->warn("B{} is missing", i * 2 + 1);
