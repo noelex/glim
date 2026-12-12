@@ -30,6 +30,51 @@ void OfflineViewer::setup_ui() {
 #endif
 }
 
+void OfflineViewer::draw_continuous_optimization(bool graph_editing) {
+  using Phase = GlobalMapping::OptimizationPhase;
+  if (graph_editing && async_global_mapping) {
+    async_global_mapping->set_continuous_optimization(false);
+  }
+  const auto phase = async_global_mapping ? async_global_mapping->optimization_phase() : Phase::STOPPED;
+  bool enabled = phase != Phase::STOPPED;
+  ImGui::BeginDisabled(!refinement_enabled);
+  if (ImGui::Checkbox("##Cont optimize", &enabled) && async_global_mapping) {
+    async_global_mapping->set_continuous_optimization(enabled);
+  }
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip("Optimize incrementally, then check the full graph. Uncheck to stop after the current step.");
+  }
+  if (enabled) {
+    ImGui::SameLine();
+    ImGui::TextUnformatted(phase == Phase::VERIFY ? "Full check" : "Incremental");
+  } else if (async_global_mapping && async_global_mapping->optimization_limit_reached()) {
+    ImGui::SameLine();
+    ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.2f, 1.0f), "Did not converge");
+  }
+  ImGui::EndDisabled();
+}
+
+void OfflineViewer::draw_refinement_controls() {
+  if (!refinement_enabled) {
+    return;
+  }
+  if (ImGui::Button("Refine")) {
+    pending_registration_action = GlobalMapping::RegistrationAction::REFINE;
+    async_global_mapping->set_continuous_optimization(false);
+  }
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip("Optimize with the finest active VGICP level. Keep coarse levels on pairs without fine matches.");
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Restore coarse")) {
+    pending_registration_action = GlobalMapping::RegistrationAction::RESTORE_COARSE;
+    async_global_mapping->set_continuous_optimization(false);
+  }
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip("Rebuild all coarser levels of existing VGICP pairs and optimize from the current poses.");
+  }
+}
+
 void OfflineViewer::main_menu() {
   bool start_open_map = false || !init_map_path.empty();
   bool start_close_map = false;
@@ -77,6 +122,40 @@ void OfflineViewer::main_menu() {
     }
 
     ImGui::EndMainMenuBar();
+  }
+
+  if (pending_registration_action) {
+    const auto action = *pending_registration_action;
+    pending_registration_action.reset();
+    progress_modal->open<std::string>("registration", [this, action](guik::ProgressInterface& progress) {
+      const bool refine = action == GlobalMapping::RegistrationAction::REFINE;
+      progress.set_title(refine ? "Refine map" : "Restore coarse levels");
+      progress.set_maximum(1);
+      try {
+        const auto report_progress = [&](int step, int total, const std::string& text) {
+          progress.set_maximum(total);
+          progress.set_current(step);
+          progress.set_text(text);
+        };
+        bool limit_reached = false;
+        const auto changed = async_global_mapping->change_registration_levels(action, report_progress, &limit_reached);
+        if (!changed) {
+          return std::string(refine ? "No coarse VGICP factors can be removed. Pairs without fine matches retain their coarse levels." : "No coarse VGICP factors to restore.");
+        }
+        if (limit_reached) {
+          return std::string(refine ? "Refinement applied." : "Coarse levels restored.") +
+                 " Optimization reached the iteration limit without converging. Use Optimize to continue.";
+        }
+        return std::string();
+      } catch (const std::exception& e) {
+        logger->error("Registration edit failed: {}", e.what());
+        return std::string("Registration edit failed. ") + e.what();
+      }
+    });
+  }
+  const auto registration_result = progress_modal->run<std::string>("registration");
+  if (registration_result && !registration_result->empty()) {
+    pfd::message("Registration", *registration_result).result();
   }
 
   // open map
@@ -129,6 +208,7 @@ void OfflineViewer::main_menu() {
       // if a map is already loaded, use existing map to load new map into
       std::shared_ptr<GlobalMapping> global_mapping;
       if (async_global_mapping) {
+        async_global_mapping->set_continuous_optimization(false);
         logger->info("global map already exists, loading new map into existing global map");
         global_mapping = std::dynamic_pointer_cast<GlobalMapping>(async_global_mapping->get_global_mapping());
       }
@@ -143,7 +223,10 @@ void OfflineViewer::main_menu() {
     if (!(*open_result)) {
       pfd::message("Error", "Failed to load map").result();
     } else {
-      async_global_mapping.reset(new glim::AsyncGlobalMapping(*open_result, 1e6));
+      refinement_enabled = (*open_result)->can_refine();
+      if (!async_global_mapping) {
+        async_global_mapping = std::make_unique<AsyncGlobalMapping>(*open_result, 1e6);
+      }
     }
   }
 
@@ -188,6 +271,7 @@ void OfflineViewer::main_menu() {
   if (start_close_map) {
     if (async_global_mapping) {
       logger->info("Closing map");
+      refinement_enabled = false;
       async_global_mapping->join();
       async_global_mapping.reset();
       clear();
@@ -204,8 +288,7 @@ std::shared_ptr<glim::GlobalMapping> OfflineViewer::load_map(guik::ProgressInter
 
   if (global_mapping == nullptr) {  // if no map is loaded yet initialize new GlobalMapping
     glim::GlobalMappingParams params;
-    params.isam2_relinearize_skip = 1;
-    params.isam2_relinearize_thresh = 0.0;
+    params.offline = true;
 
     if (!export_map_path.empty()) {
       params.enable_optimization = false;
@@ -218,7 +301,8 @@ std::shared_ptr<glim::GlobalMapping> OfflineViewer::load_map(guik::ProgressInter
     global_mapping.reset(new glim::GlobalMapping(params));
   }
 
-  if (!global_mapping->load(path)) {
+  const bool loaded = async_global_mapping ? async_global_mapping->load_additional_map(path) : global_mapping->load(path);
+  if (!loaded) {
     logger->error("failed to load {}", path);
     return nullptr;
   }
@@ -234,15 +318,11 @@ bool OfflineViewer::save_map(guik::ProgressInterface& progress, const std::strin
 }
 
 bool OfflineViewer::export_map(guik::ProgressInterface& progress, const std::string& path) {
-  progress.set_title("Export points and trajectories");
+  progress.set_title("Export points");
   progress.set_text("Concatenating submaps");
   progress.set_maximum(3);
   progress.increment();
-  const auto submaps = async_global_mapping->export_submaps();
-  if (!submaps) {
-    return false;
-  }
-  const auto points = collect_export_points(*submaps);
+  const auto points = async_global_mapping->export_points();
 
   if (!points || !points->has_points()) {
     logger->warn("No points available for export");
@@ -266,14 +346,7 @@ bool OfflineViewer::export_map(guik::ProgressInterface& progress, const std::str
     }
   }
 
-  const auto prefix = std::filesystem::path(path).stem().string() + ".";
-  const bool written = write_map_export(path, prefix, *submaps, [&](const auto& target) {
-    return glk::save_ply_binary(target.string(), ply);
-  });
-  if (written) {
-    logger->info("Exported map in graph coordinates to {}", path);
-  }
-  return written;
+  return glk::save_ply_binary(path, ply);
 }
 
 }  // namespace glim

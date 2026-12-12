@@ -19,6 +19,8 @@ public:
 
 private:
   virtual void setup_ui() override;
+  void draw_continuous_optimization(bool graph_editing) override;
+  void draw_refinement_controls() override;
 
   void main_menu();
 
@@ -29,10 +31,11 @@ private:
 private:
   std::string init_map_path;
   std::string export_map_path;
-  std::unique_ptr<guik::ProgressModal> progress_modal;
-
   std::unordered_set<std::string> imported_shared_libs;
   std::unique_ptr<AsyncGlobalMapping> async_global_mapping;
+  bool refinement_enabled = false;
+  std::optional<GlobalMapping::RegistrationAction> pending_registration_action;
+  std::unique_ptr<guik::ProgressModal> progress_modal;
 };
 
 }  // namespace glim

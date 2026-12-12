@@ -198,7 +198,6 @@ void GlobalMappingPoseGraph::save(const std::string& path) {
   optimize();
 
   const bool external_artifact_writer = static_cast<bool>(Callbacks::save_map_artifacts);
-  Eigen::Isometry3d T_map_graph = Eigen::Isometry3d::Identity();
   if (external_artifact_writer) {
     std::vector<ExportSubMap> snapshot;
     snapshot.reserve(submaps.size());
@@ -209,13 +208,6 @@ void GlobalMappingPoseGraph::save(const std::string& path) {
     Callbacks::save_map_artifacts(path, snapshot, saved);
     if (!saved) {
       logger->error("cannot save map artifacts to {}", path);
-      return;
-    }
-  } else {
-    try {
-      T_map_graph = read_map_artifact_transform(path);
-    } catch (const std::exception& e) {
-      logger->error("cannot read map artifact frame in {}: {}", path, e.what());
       return;
     }
   }
@@ -249,7 +241,7 @@ void GlobalMappingPoseGraph::save(const std::string& path) {
     }
 
     if (!external_artifact_writer) {
-      write_submap_trajectories(traj_imu_ofs, traj_lidar_ofs, *submaps[i], T_map_graph * submaps[i]->T_world_origin);
+      write_submap_trajectories(traj_imu_ofs, traj_lidar_ofs, *submaps[i], submaps[i]->T_world_origin);
     }
 
     submaps[i]->save((boost::format("%s/%06d") % path % i).str());

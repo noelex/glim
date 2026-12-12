@@ -55,6 +55,8 @@ protected:
   void viewer_loop();
 
   virtual void setup_ui() {}
+  virtual void draw_continuous_optimization(bool graph_editing);
+  virtual void draw_refinement_controls() {}
 
   void invoke(const std::function<void()>& task);
   void drawable_selection();

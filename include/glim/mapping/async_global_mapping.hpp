@@ -1,8 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <mutex>
-#include <optional>
 #include <thread>
 #include <glim/mapping/global_mapping.hpp>
 #include <glim/util/concurrent_vector.hpp>
@@ -74,7 +74,21 @@ public:
   void save(const std::string& path);
 
   gtsam_points::PointCloud::Ptr export_points();
-  std::optional<std::vector<ExportSubMap>> export_submaps();
+
+  /// The viewer can stop an offline loop without waiting for the current solve.
+  void set_continuous_optimization(bool enabled);
+  GlobalMapping::OptimizationPhase optimization_phase() const {
+    const auto state = optimization.load();
+    return state.running() ? state.phase : GlobalMapping::OptimizationPhase::STOPPED;
+  }
+  bool optimization_limit_reached() const { return optimization.load().phase == GlobalMapping::OptimizationPhase::LIMIT_REACHED; }
+
+  /// Load the additional session under the same lock as ongoing optimization.
+  bool load_additional_map(const std::string& path);
+  std::size_t change_registration_levels(
+    GlobalMapping::RegistrationAction action,
+    const GlobalMapping::RefinementProgress& progress,
+    bool* limit_reached = nullptr);
 
   std::shared_ptr<glim::GlobalMappingBase> get_global_mapping() {
     std::lock_guard<std::mutex> lock(global_mapping_mutex);
@@ -83,6 +97,7 @@ public:
 
 private:
   void run();
+  void apply_graph_requests();
 
 private:
   std::atomic_bool kill_switch;      ///< Flag to stop the thread immediately (Hard kill switch)
@@ -96,13 +111,9 @@ private:
   ConcurrentVector<SubMap::Ptr> input_submap_queue;
 
   int optimization_interval;
-  std::atomic_bool request_to_optimize;
-  std::atomic_bool request_to_recover;
-  std::atomic<double> request_to_find_overlapping_submaps;
-  std::mutex merge_request_mutex;
-  std::optional<SessionMergeOptions> merge_request;
-  std::mutex graph_factors_request_mutex;
-  gtsam::NonlinearFactorGraph graph_factors_request;
+  std::atomic<GlobalMapping::OptimizationState> optimization{GlobalMapping::OptimizationState{}};
+  std::atomic_bool optimize_pending{false};
+  ConcurrentVector<std::function<void(GlobalMappingBase&)>> graph_requests;
 
   std::mutex global_mapping_mutex;
   std::shared_ptr<glim::GlobalMappingBase> global_mapping;

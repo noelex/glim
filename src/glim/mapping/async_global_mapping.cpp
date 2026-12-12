@@ -1,32 +1,44 @@
 #include <glim/mapping/async_global_mapping.hpp>
 
+#include <stdexcept>
 #include <spdlog/spdlog.h>
 
 #include <glim/util/logging.hpp>
 #include <glim/mapping/callbacks.hpp>
 
 namespace glim {
+using Phase = GlobalMapping::OptimizationPhase;
 
 AsyncGlobalMapping::AsyncGlobalMapping(const std::shared_ptr<glim::GlobalMappingBase>& global_mapping, const int optimization_interval)
 : global_mapping(global_mapping),
   optimization_interval(optimization_interval),
   logger(create_module_logger("global")) {
-  request_to_optimize = false;
-  request_to_recover = false;
-  request_to_find_overlapping_submaps.store(-1.0);
-
-  optimize_callback_id = GlobalMappingCallbacks::request_to_optimize.add([this] { request_to_optimize = true; });
+  optimize_callback_id = GlobalMappingCallbacks::request_to_optimize.add([this] {
+    // The online viewer requests optimization every render frame.
+    if (optimize_pending.exchange(true)) {
+      return;
+    }
+    graph_requests.push_back([this](GlobalMappingBase& map) {
+      optimize_pending = false;
+      if (map.graph_edit_state() == GraphEditState::IDLE) {
+        map.optimize();
+      }
+    });
+  });
   graph_factors_callback_id = GlobalMappingCallbacks::request_to_add_graph_factors.add([this](const gtsam::NonlinearFactorGraph& factors) {
-    std::lock_guard<std::mutex> lock(graph_factors_request_mutex);
-    graph_factors_request.add(factors);
+    graph_requests.push_back([factors](GlobalMappingBase& map) { map.add_graph_factors(factors); });
   });
   merge_sessions_callback_id = GlobalMappingCallbacks::request_to_merge_sessions.add([this](const SessionMergeOptions& options) {
-    std::lock_guard<std::mutex> lock(merge_request_mutex);
-    merge_request = options;
+    graph_requests.push_back([options](GlobalMappingBase& map) { map.merge_sessions(options); });
   });
-  recover_callback_id = GlobalMappingCallbacks::request_to_recover.add([this] { request_to_recover = true; });
-  find_overlaps_callback_id =
-    GlobalMappingCallbacks::request_to_find_overlapping_submaps.add([this](double min_overlap) { request_to_find_overlapping_submaps.store(min_overlap); });
+  recover_callback_id = GlobalMappingCallbacks::request_to_recover.add([this] {
+    graph_requests.push_back([](GlobalMappingBase& map) { map.recover_graph(); });
+  });
+  find_overlaps_callback_id = GlobalMappingCallbacks::request_to_find_overlapping_submaps.add([this](double min_overlap) {
+    if (min_overlap > 0.0) {
+      graph_requests.push_back([min_overlap](GlobalMappingBase& map) { map.find_overlapping_submaps(min_overlap); });
+    }
+  });
 
   kill_switch = false;
   end_of_sequence = false;
@@ -61,6 +73,7 @@ void AsyncGlobalMapping::insert_submap(const SubMap::Ptr& submap) {
 }
 
 void AsyncGlobalMapping::join() {
+  set_continuous_optimization(false);
   end_of_sequence = true;
   if (thread.joinable()) {
     thread.join();
@@ -76,28 +89,61 @@ int AsyncGlobalMapping::workload() const {
 }
 
 void AsyncGlobalMapping::save(const std::string& path) {
+  set_continuous_optimization(false);
   logger->info("saving to {}...", path);
   std::lock_guard<std::mutex> lock(global_mapping_mutex);
+  apply_graph_requests();
   global_mapping->save(path);
   logger->info("saved");
 }
 
 gtsam_points::PointCloud::Ptr AsyncGlobalMapping::export_points() {
   std::lock_guard<std::mutex> lock(global_mapping_mutex);
+  apply_graph_requests();
   logger->info("exporting points");
-  logger->info("global_mapping: {}", global_mapping.get() == nullptr);
-  auto points = global_mapping->export_points();
-  return points;
+  return global_mapping->export_points();
 }
 
-std::optional<std::vector<ExportSubMap>> AsyncGlobalMapping::export_submaps() {
+void AsyncGlobalMapping::set_continuous_optimization(bool enabled) {
+  optimization.store({enabled ? Phase::INCREMENTAL : Phase::STOPPED});
+}
+
+bool AsyncGlobalMapping::load_additional_map(const std::string& path) {
+  set_continuous_optimization(false);
   std::lock_guard<std::mutex> lock(global_mapping_mutex);
+  apply_graph_requests();
   const auto mapping = std::dynamic_pointer_cast<GlobalMapping>(global_mapping);
-  return mapping ? mapping->export_submaps() : std::nullopt;
+  return mapping && mapping->load(path);
+}
+
+std::size_t AsyncGlobalMapping::change_registration_levels(
+  GlobalMapping::RegistrationAction action,
+  const GlobalMapping::RefinementProgress& progress,
+  bool* limit_reached) {
+  set_continuous_optimization(false);
+  std::lock_guard<std::mutex> lock(global_mapping_mutex);
+  apply_graph_requests();
+  const auto mapping = std::dynamic_pointer_cast<GlobalMapping>(global_mapping);
+  if (!mapping) {
+    throw std::logic_error("Registration refinement requires a VGICP map");
+  }
+  return mapping->change_registration_levels(action, progress, limit_reached);
+}
+
+// Dequeue only under global_mapping_mutex, so a synchronous graph operation
+// cannot overtake a request that the worker has already picked up.
+void AsyncGlobalMapping::apply_graph_requests() {
+  // Only process the current batch. If a request throws, later requests
+  // stay queued. This is the only consumer and holds global_mapping_mutex.
+  for (int remaining = graph_requests.size(); remaining > 0; --remaining) {
+    auto request = graph_requests.pop();
+    (*request)(*global_mapping);
+  }
 }
 
 void AsyncGlobalMapping::run() {
   auto last_optimization_time = std::chrono::high_resolution_clock::now();
+  const auto mapping = std::dynamic_pointer_cast<GlobalMapping>(global_mapping);
 
   while (!kill_switch) {
 #ifdef GLIM_USE_OPENCV
@@ -115,48 +161,26 @@ void AsyncGlobalMapping::run() {
         break;
       }
 
-      const double min_overlap = request_to_find_overlapping_submaps.exchange(-1.0);
-      if (min_overlap > 0.0) {
+      const bool periodic = std::chrono::high_resolution_clock::now() - last_optimization_time > std::chrono::seconds(optimization_interval);
+      if (!graph_requests.empty() || periodic || optimization.load().running()) {
         std::lock_guard<std::mutex> lock(global_mapping_mutex);
-        global_mapping->find_overlapping_submaps(min_overlap);
-      }
-
-      std::optional<SessionMergeOptions> requested_merge;
-      {
-        std::lock_guard<std::mutex> lock(merge_request_mutex);
-        requested_merge.swap(merge_request);
-      }
-      if (requested_merge) {
-        std::lock_guard<std::mutex> lock(global_mapping_mutex);
-        global_mapping->merge_sessions(*requested_merge);
-        last_optimization_time = std::chrono::high_resolution_clock::now();
-      }
-
-      gtsam::NonlinearFactorGraph requested_graph_factors;
-      {
-        std::lock_guard<std::mutex> lock(graph_factors_request_mutex);
-        requested_graph_factors = std::move(graph_factors_request);
-        graph_factors_request = gtsam::NonlinearFactorGraph();
-      }
-      if (!requested_graph_factors.empty()) {
-        std::lock_guard<std::mutex> lock(global_mapping_mutex);
-        global_mapping->add_graph_factors(requested_graph_factors);
-        last_optimization_time = std::chrono::high_resolution_clock::now();
-      }
-
-      if (request_to_optimize || std::chrono::high_resolution_clock::now() - last_optimization_time > std::chrono::seconds(optimization_interval)) {
-        std::lock_guard<std::mutex> lock(global_mapping_mutex);
-        request_to_optimize = false;
-        if (global_mapping->graph_edit_state() == GraphEditState::IDLE) {
-          global_mapping->optimize();
+        auto current = optimization.load();
+        try {
+          if (!graph_requests.empty()) {
+            apply_graph_requests();
+          } else if (global_mapping->graph_edit_state() != GraphEditState::IDLE) {
+            set_continuous_optimization(false);
+          } else if (current.running()) {
+            const auto next = mapping ? mapping->optimize_continuous_step(current) : GlobalMapping::OptimizationState{};
+            // Respect cancellation while the optimizer was busy.
+            optimization.compare_exchange_strong(current, next);
+          } else if (periodic) {
+            global_mapping->optimize_incremental();
+          }
+        } catch (const std::exception& e) {
+          logger->error("Global mapping update failed: {}", e.what());
+          set_continuous_optimization(false);
         }
-        last_optimization_time = std::chrono::high_resolution_clock::now();
-      }
-
-      if (request_to_recover) {
-        std::lock_guard<std::mutex> lock(global_mapping_mutex);
-        request_to_recover = false;
-        global_mapping->recover_graph();
         last_optimization_time = std::chrono::high_resolution_clock::now();
       }
 

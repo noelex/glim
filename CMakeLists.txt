@@ -133,10 +133,6 @@ if(BUILD_WITH_OPENCV)
 endif()
 list(APPEND glim_LIBRARIES glim)
 
-# Offline comparison of gravity factors against a fixed saved mapping graph.
-add_executable(glim_gravity_experiment EXCLUDE_FROM_ALL src/glim/mapping/gravity_map_experiment.cpp)
-target_link_libraries(glim_gravity_experiment PRIVATE glim)
-
 # Create shared libraries for estimation modules
 list(APPEND module_srcs
   src/glim/odometry/odometry_estimation_ct_create.cpp

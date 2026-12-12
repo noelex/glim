@@ -414,18 +414,23 @@ void InteractiveViewer::drawable_selection() {
   }
 
   ImGui::SameLine();
+  draw_continuous_optimization(graph_editing);
+  draw_refinement_controls();
+  ImGui::EndDisabled();
+
+  ImGui::End();
+}
+
+void InteractiveViewer::draw_continuous_optimization(bool graph_editing) {
   ImGui::Checkbox("##Cont optimize", &cont_optimize);
   if (graph_editing) {
     cont_optimize = false;
   } else if (cont_optimize) {
     GlobalMappingCallbacks::request_to_optimize();
   }
-  if (!graph_editing) {
-    show_note("Continuously optimize the graph.");
+  if (!graph_editing && ImGui::IsItemHovered()) {
+    ImGui::SetTooltip("Continuously optimize the graph.");
   }
-  ImGui::EndDisabled();
-
-  ImGui::End();
 }
 
 void InteractiveViewer::draw_submap_pruning_window() {

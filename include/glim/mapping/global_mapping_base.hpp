@@ -70,6 +70,9 @@ public:
    */
   virtual void optimize();
 
+  /// A periodic background step. Backends with a single mode use optimize().
+  virtual void optimize_incremental() { optimize(); }
+
   /**
    * @brief Get the current graph editing state
    */

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <any>
+#include <functional>
 #include <memory>
 #include <random>
 #include <glim/mapping/graph_edit.hpp>
@@ -34,6 +35,7 @@ public:
   bool enable_gpu;
   bool enable_imu;
   bool enable_optimization;
+  bool offline = false;  ///< Use precise incremental updates with explicit full passes in the offline viewer.
   bool enable_gravity_factor;
   double gravity_factor_sigma;  ///< Fixed angular standard deviation in radians.
   bool enable_between_factors;
@@ -64,6 +66,23 @@ public:
   virtual void find_overlapping_submaps(double min_overlap) override;
   virtual void add_graph_factors(const gtsam::NonlinearFactorGraph& factors) override;
   virtual void optimize() override;
+  void optimize_incremental() override;
+  enum class OptimizationPhase { STOPPED, INCREMENTAL, VERIFY, LIMIT_REACHED };
+  struct OptimizationState {
+    OptimizationPhase phase = OptimizationPhase::STOPPED;
+    int steps_in_phase = 0;
+    bool running() const { return phase == OptimizationPhase::INCREMENTAL || phase == OptimizationPhase::VERIFY; }
+  };
+  /// Run one offline iteration and return the state to schedule next.
+  OptimizationState optimize_continuous_step(OptimizationState state);
+  bool can_refine() const { return params.offline && params.enable_optimization; }
+
+  enum class RegistrationAction { REFINE, RESTORE_COARSE };
+  using RefinementProgress = std::function<void(int step, int total, const std::string& message)>;
+  /// Run the edit on a trial graph. Returns the number of changed VGICP factors.
+  /// A valid edit is kept even if full checks exhaust their budget. In that
+  /// case limit_reached reports that further optimization may be useful.
+  std::size_t change_registration_levels(RegistrationAction action, const RefinementProgress& progress = {}, bool* limit_reached = nullptr);
   virtual GraphEditState graph_edit_state() const override;
   virtual void merge_sessions(const SessionMergeOptions& options) override;
 
@@ -84,7 +103,9 @@ private:
   std::shared_ptr<gtsam::NonlinearFactorGraph> create_matching_cost_factors(int current) const;
   gtsam::NonlinearFactorGraph create_overlapping_factors(const gtsam::Values& values, const gtsam::NonlinearFactorGraph& factors, double min_overlap) const;
 
+  void append_matching_costs(gtsam::NonlinearFactorGraph& graph, const std::vector<MatchingCostRecord>& factors, int start_from_frame_id) const;
   void update_submaps();
+  bool optimize_step(bool full, OptimizationState* loop = nullptr);
   void notify_graph_edit_state() const;
   void notify_candidate_graph() const;
   void rebuild_pruned_mask();
@@ -95,7 +116,14 @@ private:
   gtsam_points::ISAM2ResultExt update_isam2(
     const gtsam::NonlinearFactorGraph& new_factors,
     const gtsam::Values& new_values,
-    const gtsam::FactorIndices& remove_factors = {});
+    const gtsam::FactorIndices& remove_factors = {},
+    bool full = false,
+    OptimizationState* loop = nullptr);
+  gtsam_points::ISAM2ResultExt update_isam2_impl(
+    const gtsam::NonlinearFactorGraph& new_factors,
+    const gtsam::Values& new_values,
+    const gtsam::FactorIndices& remove_factors,
+    bool full);
 
   void recover_graph() override;
   std::pair<gtsam::NonlinearFactorGraph, gtsam::Values> recover_graph(const gtsam::NonlinearFactorGraph& graph, const gtsam::Values& values, int start_from_frame_id) const;

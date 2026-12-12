@@ -4,6 +4,7 @@
 #include <cmath>
 #include <map>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -58,6 +59,74 @@ using gtsam::symbol_shorthand::X;
 using Callbacks = GlobalMappingCallbacks;
 
 namespace {
+constexpr double offline_relinearize_threshold = 0.00015;
+
+struct PoseChange {
+  double translation = 0.0;
+  double rotation = 0.0;
+};
+
+// Compare consecutive estimates, not iSAM2 deltas relative to potentially
+// different linearization points. Include every active submap origin.
+PoseChange log_pose_change(spdlog::logger& logger, bool full, const gtsam::Values& before, const gtsam::Values& after) {
+  PoseChange change;
+  int translation_id = -1;
+  int rotation_id = -1;
+  for (const auto& value : after) {
+    const gtsam::Symbol symbol(value.key);
+    if (symbol.chr() != 'x') {
+      continue;
+    }
+    const auto delta = before.at<gtsam::Pose3>(value.key).between(value.value.cast<gtsam::Pose3>());
+    const double translation = delta.translation().norm();
+    const double rotation = gtsam::Rot3::Logmap(delta.rotation()).norm();
+    if (!std::isfinite(translation) || !std::isfinite(rotation)) {
+      throw std::runtime_error("Non-finite submap pose change");
+    }
+    if (translation_id < 0 || translation > change.translation) {
+      change.translation = translation;
+      translation_id = symbol.index();
+    }
+    if (rotation_id < 0 || rotation > change.rotation) {
+      change.rotation = rotation;
+      rotation_id = symbol.index();
+    }
+  }
+  if (translation_id >= 0) {
+    logger.info(
+      "{} max translation={:.4f} mm (#{}) rotation={:.4f} mrad (#{})",
+      full ? "full" : "incremental",
+      change.translation * 1e3,
+      translation_id,
+      change.rotation * 1e3,
+      rotation_id);
+  }
+  return change;
+}
+
+using Phase = GlobalMapping::OptimizationPhase;
+using OptimizationState = GlobalMapping::OptimizationState;
+constexpr int max_incremental_steps = 30;
+constexpr int max_full_checks = 4;
+constexpr PoseChange incremental_limit{0.5e-3, 0.05e-3};  // metres, radians
+constexpr PoseChange full_check_limit{2.0e-3, 0.1e-3};
+
+OptimizationState advance_optimization(OptimizationState state, const PoseChange& change) {
+  // A full pass can change VGICP correspondences even when incremental
+  // relinearization has stopped. Once verifying, stay in full mode.
+  const bool verify = state.phase == Phase::VERIFY;
+  const auto& limit = verify ? full_check_limit : incremental_limit;
+  const bool stable = change.translation <= limit.translation && change.rotation <= limit.rotation;
+  ++state.steps_in_phase;
+  if (!verify) {
+    return stable || state.steps_in_phase >= max_incremental_steps ? OptimizationState{Phase::VERIFY} : state;
+  }
+  if (stable) {
+    return {};
+  }
+  return state.steps_in_phase >= max_full_checks ? OptimizationState{Phase::LIMIT_REACHED} : state;
+}
+
 RegistrationParams read_registration_params(const Config& config) {
   RegistrationParams p;
   p.submap_voxel_resolution = config.param<double>("global_mapping", "submap_voxel_resolution").value_or(p.submap_voxel_resolution);
@@ -90,15 +159,43 @@ RegistrationParams legacy_registration_params(const std::string& path, const Reg
   return fallback;
 }
 
+gtsam::ISAM2UpdateParams full_update_params() {
+  // force_relinearize bypasses the skip interval. forceFullSolve also selects
+  // every key for relinearization in ISAM2Ext, including keys below threshold.
+  gtsam::ISAM2UpdateParams update;
+  update.force_relinearize = true;
+  update.forceFullSolve = true;
+  return update;
+}
+
+using UnsupportedLevels = std::set<std::tuple<int, int, int>>;
+
+bool has_zero_inliers(const gtsam::NonlinearFactor& factor) {
+  if (const auto vgicp = dynamic_cast<const gtsam_points::IntegratedVGICPFactor*>(&factor)) {
+    return vgicp->num_inliers() == 0;
+  }
+#ifdef GTSAM_POINTS_USE_CUDA
+  if (const auto gpu = dynamic_cast<const gtsam_points::IntegratedVGICPFactorGPU*>(&factor)) {
+    return gpu->num_inliers() == 0;
+  }
+#endif
+  return false;
+}
+
 // Record the actual target voxelmap of each live factor. Counting factors
 // cannot distinguish a sparse selection such as {0, 2} from {0, 1}.
 void collect_matching_costs(
   const gtsam::NonlinearFactorGraph& graph,
   const std::vector<SubMap::Ptr>& submaps,
   gtsam::NonlinearFactorGraph& serializable,
-  GraphMetadata& metadata) {
+  GraphMetadata& metadata,
+  bool include_gicp = true,
+  UnsupportedLevels* unsupported = nullptr) {
   std::map<std::tuple<int, int, std::string>, std::vector<int>> edges;
   for (const auto& factor : graph) {
+    if (!factor) {
+      continue;
+    }
     std::string type;
     const gtsam_points::GaussianVoxelMap* target = nullptr;
     if (const auto vgicp = dynamic_cast<const gtsam_points::IntegratedVGICPFactor*>(factor.get())) {
@@ -109,7 +206,7 @@ void collect_matching_costs(
       type = "vgicp_gpu";
       target = gpu->get_target().get();
 #endif
-    } else if (dynamic_cast<const gtsam_points::IntegratedGICPFactor*>(factor.get())) {
+    } else if (include_gicp && dynamic_cast<const gtsam_points::IntegratedGICPFactor*>(factor.get())) {
       type = "gicp";
     } else {
       serializable.push_back(factor);
@@ -125,6 +222,9 @@ void collect_matching_costs(
         throw std::runtime_error("VGICP target does not belong to the submap pyramid");
       }
       levels.push_back(std::distance(pyramid.begin(), it));
+      if (unsupported && has_zero_inliers(*factor)) {
+        unsupported->emplace(first, second, levels.back());
+      }
     }
   }
   for (auto& [key, levels] : edges) {
@@ -505,6 +605,163 @@ gtsam::NonlinearFactorGraph GlobalMapping::create_overlapping_factors(const gtsa
   return overlapping_factors;
 }
 
+void GlobalMapping::append_matching_costs(
+  gtsam::NonlinearFactorGraph& graph,
+  const std::vector<MatchingCostRecord>& matching_cost_factors,
+  int start_from_frame_id) const {
+  for (const auto& factor : matching_cost_factors) {
+    const auto& type = factor.type;
+    const auto first = factor.first + start_from_frame_id;
+    const auto second = factor.second + start_from_frame_id;
+
+    if (type == "gicp") {
+      graph.emplace_shared<gtsam_points::IntegratedGICPFactor>(X(first), X(second), submaps[first]->frame, submaps[second]->frame);
+    } else if (type == "vgicp" || type == "vgicp_gpu") {
+      const auto& pyramid = submaps[first]->voxelmaps;
+      auto levels = factor.levels;
+      if (levels.empty()) {
+        levels.resize(pyramid.size());
+        std::iota(levels.begin(), levels.end(), 0);
+      }
+      if (params.enable_gpu) {
+#ifdef GTSAM_POINTS_USE_CUDA
+        const auto stream_buffer = std::any_cast<std::shared_ptr<gtsam_points::StreamTempBufferRoundRobin>>(stream_buffer_roundrobin)->get_stream_buffer();
+        const auto& stream = stream_buffer.first;
+        const auto& buffer = stream_buffer.second;
+
+        for (int level : levels) {
+          graph.emplace_shared<gtsam_points::IntegratedVGICPFactorGPU>(X(first), X(second), pyramid.at(level), subsampled_submaps[second], stream, buffer);
+        }
+#else
+        logger->warn("GPU is enabled but gtsam_points was built without CUDA!!");
+#endif
+      } else {
+        for (int level : levels) {
+          graph.emplace_shared<gtsam_points::IntegratedVGICPFactor>(X(first), X(second), pyramid.at(level), subsampled_submaps[second]);
+        }
+      }
+    } else {
+      logger->warn("unsupported matching cost factor type ({})", type);
+    }
+  }
+}
+
+std::size_t GlobalMapping::change_registration_levels(RegistrationAction action, const RefinementProgress& progress, bool* limit_reached) {
+  if (limit_reached) {
+    *limit_reached = false;
+  }
+  if (!can_refine() || edit_state != GraphEditState::IDLE || isam2->empty() || !new_factors->empty() || !new_values->empty()) {
+    throw std::logic_error("Registration refinement requires an idle offline map with optimization enabled");
+  }
+
+  const bool refine = action == RegistrationAction::REFINE;
+  constexpr int total = 1 + max_incremental_steps + max_full_checks;
+  if (progress) {
+    progress(0, total, "Preparing registration factors");
+  }
+  CandidateGraph edited;
+  GraphMetadata metadata;
+  // Keep all non-VGICP factors, including user closures and GICP, as-is.
+  UnsupportedLevels unsupported;
+  std::set<std::pair<int, int>> reduced_pairs;
+  collect_matching_costs(isam2->getFactorsUnsafe(), submaps, edited.factors, metadata, false, refine ? &unsupported : nullptr);
+  std::size_t changed = 0;
+  for (auto& edge : metadata.matching_cost_factors) {
+    const auto& pyramid = submaps.at(edge.first)->voxelmaps;
+    const auto resolution = [&](int level) { return pyramid.at(level)->voxel_resolution(); };
+    // Sparse edges may lack level zero. Never delete the last constraint on a pair.
+    const int finest = *std::min_element(edge.levels.begin(), edge.levels.end(), [&](int a, int b) { return resolution(a) < resolution(b); });
+    if (refine) {
+      if (edge.levels.size() == 1) {
+        continue;
+      }
+      if (unsupported.count({edge.first, edge.second, finest})) {
+        logger->info("Keeping coarse levels on {} -> {} (no fine inliers)", edge.first, edge.second);
+        continue;
+      }
+      reduced_pairs.emplace(edge.first, edge.second);
+      changed += edge.levels.size() - 1;
+      edge.levels = {finest};
+    } else {
+      // Restore the target's own pyramid, including after a merge or reload.
+      for (int level = 0; level < pyramid.size(); ++level) {
+        if (resolution(level) > resolution(finest) && std::find(edge.levels.begin(), edge.levels.end(), level) == edge.levels.end()) {
+          edge.levels.push_back(level);
+          ++changed;
+        }
+      }
+      std::sort(edge.levels.begin(), edge.levels.end());
+    }
+  }
+  if (!changed) {
+    return 0;
+  }
+
+  // Fresh VGICP factors isolate mutable correspondence caches from the live solver.
+  append_matching_costs(edited.factors, metadata.matching_cost_factors, 0);
+  edited.values = isam2->calculateEstimate();
+  TrialISAM2Build trial;
+  OptimizationState state{Phase::INCREMENTAL};
+  const auto run_trial = [&] {
+    trial = build_trial_isam2(edited.factors, edited.values, create_isam2_params());
+    log_pose_change(*logger, false, edited.values, trial.estimate);
+    int step = 0;
+    while (state.running()) {
+      const bool verify = state.phase == Phase::VERIFY;
+      ++step;
+      if (progress) {
+        const auto label = verify ? "Full check " : "Incremental optimization ";
+        progress(step, total, label + std::to_string(state.steps_in_phase + 1) + "/" + std::to_string(verify ? max_full_checks : max_incremental_steps));
+      }
+      trial.update_result = verify ? trial.optimizer->update({}, {}, full_update_params()) : trial.optimizer->update();
+      auto next = trial.optimizer->calculateEstimate();
+      const auto change = log_pose_change(*logger, verify, trial.estimate, next);
+      trial.estimate = std::move(next);
+      state = advance_optimization(state, change);
+    }
+  };
+#ifdef GTSAM_USE_TBB
+  static_cast<tbb::task_arena*>(tbb_task_arena.get())->execute(run_trial);
+#else
+  run_trial();
+#endif
+  // The iteration limit only stops the solver. Both outcomes must still
+  // pass the same validity checks before the live graph can be replaced.
+  if (!trial.optimizer->getDelta().vector().allFinite()) {
+    throw std::runtime_error("Non-finite registration update");
+  }
+  // Verify the rebuilt factors too. A Between factor can keep the graph
+  // connected even if a previously supported fine registration loses all hits.
+  if (refine) {
+    for (const auto& factor : trial.optimizer->getFactorsUnsafe()) {
+      if (factor && has_zero_inliers(*factor)) {
+        const int first = gtsam::Symbol(factor->keys().at(0)).index();
+        const int second = gtsam::Symbol(factor->keys().at(1)).index();
+        if (reduced_pairs.count({first, second})) {
+          throw std::runtime_error("Lost all fine matches on " + std::to_string(first) + " -> " + std::to_string(second) + ". The original map is unchanged.");
+        }
+      }
+    }
+  }
+  if (progress) {
+    progress(total, total, "Applying registration factors");
+  }
+  edited.values = std::move(trial.estimate);
+  isam2 = std::move(trial.optimizer);
+  update_submaps();
+  Callbacks::on_candidate_graph_updated(edited);
+  Callbacks::on_smoother_update_result(*isam2, trial.update_result);
+  Callbacks::on_update_submaps(submaps);
+  logger->info("{} {} coarse VGICP factors", refine ? "removed" : "restored", changed);
+  if (state.phase == Phase::LIMIT_REACHED) {
+    logger->warn("{} applied without convergence after {} full checks", refine ? "Refine" : "Restore coarse", max_full_checks);
+    if (limit_reached) {
+      *limit_reached = true;
+    }
+  }
+  return changed;
+}
+
 void GlobalMapping::add_graph_factors(const gtsam::NonlinearFactorGraph& factors) {
   if (factors.empty()) {
     return;
@@ -538,19 +795,45 @@ void GlobalMapping::add_graph_factors(const gtsam::NonlinearFactorGraph& factors
 }
 
 void GlobalMapping::optimize() {
+  optimize_step(params.offline);
+}
+
+void GlobalMapping::optimize_incremental() {
+  optimize_step(false);
+}
+
+GlobalMapping::OptimizationState GlobalMapping::optimize_continuous_step(OptimizationState state) {
+  if (!state.running() || !params.offline || !params.enable_optimization || edit_state != GraphEditState::IDLE || isam2->empty()) {
+    return {};
+  }
+
+  const bool verify = state.phase == Phase::VERIFY;
+  if (!optimize_step(verify, &state)) {
+    logger->error("Stopping continuous optimization after a failed update");
+    return {};
+  }
+  if (state.phase == Phase::LIMIT_REACHED) {
+    logger->warn("Continuous optimization stopped without convergence after {} full checks", max_full_checks);
+  } else if (!state.running()) {
+    logger->info("Continuous optimization converged after full verification");
+  }
+  return state;
+}
+
+bool GlobalMapping::optimize_step(bool full, OptimizationState* loop) {
   if (edit_state != GraphEditState::IDLE) {
     logger->warn("cannot optimize while graph editing is in progress");
-    return;
+    return false;
   }
 
   if (isam2->empty()) {
-    return;
+    return false;
   }
 
   logger->debug("|new_factors|={} |new_values|={}", new_factors->size(), new_values->size());
 
   Callbacks::on_smoother_update(*isam2, *new_factors, *new_values);
-  auto result = update_isam2(*new_factors, *new_values);
+  auto result = update_isam2(*new_factors, *new_values, {}, full, loop);
 
   new_factors.reset(new gtsam::NonlinearFactorGraph);
   new_values.reset(new gtsam::Values);
@@ -559,6 +842,7 @@ void GlobalMapping::optimize() {
 
   update_submaps();
   Callbacks::on_update_submaps(submaps);
+  return result.num_values > 0;
 }
 
 GraphEditState GlobalMapping::graph_edit_state() const {
@@ -629,6 +913,9 @@ bool GlobalMapping::try_commit_candidate() {
 
     auto committed_result = trial_build.update_result;
     if (params.enable_optimization) {
+      if (params.offline) {
+        log_pose_change(*logger, false, candidate->values, trial_build.estimate);
+      }
       isam2 = std::move(trial_build.optimizer);
     } else {
       auto committed = std::make_unique<gtsam_points::ISAM2ExtDummy>(create_isam2_params());
@@ -808,15 +1095,44 @@ gtsam::ISAM2Params GlobalMapping::create_isam2_params() const {
     gtsam::ISAM2DoglegParams dogleg_params;
     isam2_params.setOptimizationParams(dogleg_params);
   }
-  isam2_params.relinearizeSkip = params.isam2_relinearize_skip;
-  isam2_params.setRelinearizeThreshold(params.isam2_relinearize_thresh);
+  isam2_params.relinearizeSkip = params.offline ? 1 : params.isam2_relinearize_skip;
+  isam2_params.setRelinearizeThreshold(params.offline ? offline_relinearize_threshold : params.isam2_relinearize_thresh);
   return isam2_params;
 }
 
 gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2(
   const gtsam::NonlinearFactorGraph& new_factors,
   const gtsam::Values& new_values,
-  const gtsam::FactorIndices& remove_factors) {
+  const gtsam::FactorIndices& remove_factors,
+  bool full,
+  OptimizationState* loop) {
+  // An internal retry belongs to the original step. Keep its baseline and
+  // avoid extra estimate snapshots in online or optimization-disabled maps.
+  const bool measure = params.offline && params.enable_optimization && (loop || logger->should_log(spdlog::level::info));
+  gtsam::Values before;
+  if (measure) {
+    if (!isam2->empty()) {
+      before = isam2->calculateEstimate();
+    }
+    // On load or insertion, new poses have no previous optimizer estimate.
+    before.insert_or_assign(new_values);
+  }
+
+  auto result = update_isam2_impl(new_factors, new_values, remove_factors, full);
+  if (measure && result.num_values > 0) {
+    const auto change = log_pose_change(*logger, full, before, isam2->calculateEstimate());
+    if (loop) {
+      *loop = advance_optimization(*loop, change);
+    }
+  }
+  return result;
+}
+
+gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2_impl(
+  const gtsam::NonlinearFactorGraph& new_factors,
+  const gtsam::Values& new_values,
+  const gtsam::FactorIndices& remove_factors,
+  bool full) {
   gtsam_points::ISAM2ResultExt result;
 
   gtsam::Key indeterminant_nearby_key = 0;
@@ -825,7 +1141,14 @@ gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2(
     auto arena = static_cast<tbb::task_arena*>(tbb_task_arena.get());
     arena->execute([&] {
 #endif
-      result = isam2->update(new_factors, new_values, remove_factors);
+      if (full && params.enable_optimization) {
+        // The dummy optimizer only implements the factor-indices overload.
+        auto update = full_update_params();
+        update.removeFactorIndices = remove_factors;
+        result = isam2->update(new_factors, new_values, update);
+      } else {
+        result = isam2->update(new_factors, new_values, remove_factors);
+      }
 #ifdef GTSAM_USE_TBB
     });
 #endif
@@ -859,7 +1182,7 @@ gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2(
     }
 
     logger->warn("reset isam2");
-    return update_isam2(factors, values);
+    return update_isam2_impl(factors, values, {}, false);
   }
 
   return result;
@@ -879,7 +1202,6 @@ void GlobalMapping::save(const std::string& path) {
   const auto active_factors = filter_factors_by_keys(isam2->getFactorsUnsafe(), pruned_keys);
   const auto active_values = filter_values_by_keys(isam2->calculateEstimate(), pruned_keys);
   const bool external_artifact_writer = static_cast<bool>(Callbacks::save_map_artifacts);
-  Eigen::Isometry3d T_map_graph = Eigen::Isometry3d::Identity();
   gtsam::NonlinearFactorGraph serializable_factors;
   std::ostringstream graph_text;
   try {
@@ -910,13 +1232,6 @@ void GlobalMapping::save(const std::string& path) {
       logger->error("cannot save map artifacts to {}", path);
       return;
     }
-  } else {
-    try {
-      T_map_graph = read_map_artifact_transform(path);
-    } catch (const std::exception& e) {
-      logger->error("cannot read map artifact frame in {}: {}", path, e.what());
-      return;
-    }
   }
 
   logger->info("serializing factor graph to {}/graph.bin", path);
@@ -945,7 +1260,7 @@ void GlobalMapping::save(const std::string& path) {
         write_tum_pose(odom_imu_ofs, frame->stamp, frame->T_world_imu);
       }
       if (!external_artifact_writer) {
-        write_submap_trajectories(traj_imu_ofs, traj_lidar_ofs, *submaps[i], T_map_graph * submaps[i]->T_world_origin);
+        write_submap_trajectories(traj_imu_ofs, traj_lidar_ofs, *submaps[i], submaps[i]->T_world_origin);
       }
     }
 
@@ -1146,41 +1461,7 @@ bool GlobalMapping::load(const std::string& path) {
   values = filter_values_by_keys(values, loaded_pruned_keys);
 
   logger->info("creating matching cost factors");
-  for (const auto& factor : matching_cost_factors) {
-    const auto& type = factor.type;
-    const auto first = factor.first + start_from_frame_id;
-    const auto second = factor.second + start_from_frame_id;
-
-    if (type == "gicp") {
-      graph.emplace_shared<gtsam_points::IntegratedGICPFactor>(X(first), X(second), submaps[first]->frame, submaps[second]->frame);
-    } else if (type == "vgicp" || type == "vgicp_gpu") {
-      const auto& pyramid = submaps[first]->voxelmaps;
-      auto levels = factor.levels;
-      if (levels.empty()) {
-        levels.resize(pyramid.size());
-        std::iota(levels.begin(), levels.end(), 0);
-      }
-      if (params.enable_gpu) {
-#ifdef GTSAM_POINTS_USE_CUDA
-        const auto stream_buffer = std::any_cast<std::shared_ptr<gtsam_points::StreamTempBufferRoundRobin>>(stream_buffer_roundrobin)->get_stream_buffer();
-        const auto& stream = stream_buffer.first;
-        const auto& buffer = stream_buffer.second;
-
-        for (int level : levels) {
-          graph.emplace_shared<gtsam_points::IntegratedVGICPFactorGPU>(X(first), X(second), pyramid.at(level), subsampled_submaps[second], stream, buffer);
-        }
-#else
-        logger->warn("GPU is enabled but gtsam_points was built without CUDA!!");
-#endif
-      } else {
-        for (int level : levels) {
-          graph.emplace_shared<gtsam_points::IntegratedVGICPFactor>(X(first), X(second), pyramid.at(level), subsampled_submaps[second]);
-        }
-      }
-    } else {
-      logger->warn("unsupported matching cost factor type ({})", type);
-    }
-  }
+  append_matching_costs(graph, matching_cost_factors, start_from_frame_id);
 
   const size_t num_factors_before = graph.size();
   const auto remove_loc = std::remove_if(graph.begin(), graph.end(), [](const auto& factor) { return factor == nullptr; });
@@ -1216,7 +1497,6 @@ bool GlobalMapping::load(const std::string& path) {
   }
 
   if (start_from_frame_id <= 0) {
-    logger->info("optimize");
     Callbacks::on_smoother_update(*isam2, graph, values);
     auto result = update_isam2(graph, values);
     Callbacks::on_smoother_update_result(*isam2, result);
