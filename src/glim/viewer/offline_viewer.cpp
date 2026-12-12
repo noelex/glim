@@ -96,14 +96,21 @@ void OfflineViewer::main_menu() {
       logger->debug("open map from {}", map_path);
       recent_files.push(map_path);
 
-      if (boost::filesystem::exists(map_path + "/config")) {
-        logger->info("Use config from {}", map_path + "/config");
-        GlobalConfig::instance(map_path + "/config", true);
-      } else {
+      const auto config_dir = map_path + "/config";
+      std::string ros_config_path;
+      if (!boost::filesystem::is_regular_file(config_dir + "/config.json")) {
         logger->warn("No config found in {}", map_path);
+      } else if (!async_global_mapping) {
+        logger->info("Use config from {}", config_dir);
+        GlobalConfig::instance(config_dir, true);
+      } else {
+        // Import the source's extension classes without replacing the target
+        // configuration that will be dumped on save.
+        const Config source(config_dir + "/config.json");
+        ros_config_path = config_dir + "/" + source.param<std::string>("global", "config_ros").value_or("config_ros.json");
       }
 
-      const Config config_ros(GlobalConfig::get_config_path("config_ros"));
+      const Config config_ros(ros_config_path.empty() ? GlobalConfig::get_config_path("config_ros") : ros_config_path);
       const std::vector<std::string> ext_module_names = config_ros.param<std::vector<std::string>>("glim_ros", "extension_modules", {});
       for (const auto& name : ext_module_names) {
         if (name.find("viewer") != std::string::npos || name.find("monitor") != std::string::npos) {
@@ -169,15 +176,11 @@ void OfflineViewer::main_menu() {
   if (async_global_mapping && !export_map_path.empty()) {
     logger->info("Exporting map to {}", export_map_path);
     const std::string path = export_map_path;
-    progress_modal->open<std::string>("auto_export", [this, path = path](guik::ProgressInterface& progress) {
-      export_map(progress, path);
-      return path;
-    });
+    progress_modal->open<bool>("auto_export", [this, path](guik::ProgressInterface& progress) { return export_map(progress, path); });
     export_map_path.clear();
   }
-  auto auto_export_result = progress_modal->run<std::string>("auto_export");
+  auto auto_export_result = progress_modal->run<bool>("auto_export");
   if (auto_export_result) {
-    logger->info("Exported map to {}", *auto_export_result);
     request_to_terminate = true;
   }
 
@@ -231,11 +234,15 @@ bool OfflineViewer::save_map(guik::ProgressInterface& progress, const std::strin
 }
 
 bool OfflineViewer::export_map(guik::ProgressInterface& progress, const std::string& path) {
-  progress.set_title("Export points");
+  progress.set_title("Export points and trajectories");
   progress.set_text("Concatenating submaps");
   progress.set_maximum(3);
   progress.increment();
-  auto points = async_global_mapping->export_points();
+  const auto submaps = async_global_mapping->export_submaps();
+  if (!submaps) {
+    return false;
+  }
+  const auto points = collect_export_points(*submaps);
 
   if (!points || !points->has_points()) {
     logger->warn("No points available for export");
@@ -259,8 +266,14 @@ bool OfflineViewer::export_map(guik::ProgressInterface& progress, const std::str
     }
   }
 
-  glk::save_ply_binary(path, ply);
-  return true;
+  const auto prefix = std::filesystem::path(path).stem().string() + ".";
+  const bool written = write_map_export(path, prefix, *submaps, [&](const auto& target) {
+    return glk::save_ply_binary(target.string(), ply);
+  });
+  if (written) {
+    logger->info("Exported map in graph coordinates to {}", path);
+  }
+  return written;
 }
 
 }  // namespace glim

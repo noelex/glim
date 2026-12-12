@@ -86,12 +86,13 @@ gtsam::NonlinearFactorGraph filter_factors_by_keys(const gtsam::NonlinearFactorG
 void validate_factor_keys(const gtsam::NonlinearFactorGraph& factors, const gtsam::Values& values);
 
 /**
- * @brief Full pose gauge anchor information
+ * @brief Pose gauge anchor information
  */
 struct PoseGaugeAnchor {
   enum class Type {
     POSE_PRIOR,
     LINEAR_DAMPING,
+    POSITION_HEADING,
   };
 
   Type type;
@@ -102,22 +103,22 @@ struct PoseGaugeAnchor {
 };
 
 /**
- * @brief Find full pose gauge anchors
+ * @brief Find pose gauge anchors
  * @param factors Factors to inspect
- * @return Full pose gauge anchors on X keys
+ * @return Pose gauge anchors on X keys
  */
 std::vector<PoseGaugeAnchor> find_pose_gauge_anchors(const gtsam::NonlinearFactorGraph& factors);
 
 /**
- * @brief Select the primary gauge pose from full pose anchors
- * @param anchors Full pose anchors to inspect
+ * @brief Select the primary gauge pose from pose anchors
+ * @param anchors Pose anchors to inspect
  * @return Anchored X key with the lowest submap ID
  * @throws std::invalid_argument if no anchor is available
  */
 gtsam::Key select_pose_gauge_anchor_key(const std::vector<PoseGaugeAnchor>& anchors);
 
 /**
- * @brief Preserve or deterministically transfer the full pose gauge anchor
+ * @brief Preserve or deterministically transfer the pose gauge anchor
  * @param candidate_factors Candidate factors to update
  * @param candidate_values Candidate values after pruning
  * @param original_anchors Anchors from the target graph
@@ -152,7 +153,7 @@ struct GraphConnectivity {
  * @brief Analyze graph connectivity using factors as hyperedges over value keys
  * @param values Graph values
  * @param factors Graph factors
- * @param anchor_key Full pose gauge anchor key
+ * @param anchor_key Pose gauge anchor key
  * @return Complete key components and pose reachability diagnostics
  */
 GraphConnectivity analyze_graph_connectivity(const gtsam::Values& values, const gtsam::NonlinearFactorGraph& factors, gtsam::Key anchor_key);
@@ -213,6 +214,7 @@ gtsam::Values transform_session_values(const gtsam::Values& values, const gtsam:
  * @param source_begin First submap ID owned by the source session
  * @param total_submaps Total target and source submap count
  * @param options Frozen session merge options
+ * @param sessions Original recording ranges in the combined submap numbering
  * @return Candidate graph and connectivity diagnostics
  */
 CandidateGraph build_session_merge_candidate(
@@ -222,7 +224,8 @@ CandidateGraph build_session_merge_candidate(
   const gtsam::Values& source_values,
   int source_begin,
   int total_submaps,
-  const SessionMergeOptions& options);
+  const SessionMergeOptions& options,
+  const std::vector<RegistrationSession>& sessions = {});
 
 /**
  * @brief Build and validate a graph in a fresh iSAM2 instance

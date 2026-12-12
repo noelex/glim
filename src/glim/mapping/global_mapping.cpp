@@ -1,6 +1,12 @@
 #include <glim/mapping/global_mapping.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <map>
+#include <numeric>
+#include <sstream>
+#include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 #include <spdlog/spdlog.h>
 #include <boost/filesystem.hpp>
@@ -10,6 +16,7 @@
 #include <gtsam/slam/BetweenFactor.h>
 #include <gtsam/slam/PoseRotationPrior.h>
 #include <gtsam/slam/PoseTranslationPrior.h>
+#include <gtsam/navigation/AttitudeFactor.h>
 #include <gtsam/navigation/ImuBias.h>
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
@@ -35,6 +42,7 @@
 #include <glim/mapping/callbacks.hpp>
 #include <glim/mapping/graph_edit.hpp>
 #include <glim/mapping/graph_metadata.hpp>
+#include <glim/mapping/pose3_gauge_factor.hpp>
 
 #ifdef GTSAM_USE_TBB
 #include <tbb/task_arena.h>
@@ -49,24 +57,97 @@ using gtsam::symbol_shorthand::X;
 
 using Callbacks = GlobalMappingCallbacks;
 
+namespace {
+RegistrationParams read_registration_params(const Config& config) {
+  RegistrationParams p;
+  p.submap_voxel_resolution = config.param<double>("global_mapping", "submap_voxel_resolution").value_or(p.submap_voxel_resolution);
+  p.submap_voxel_resolution_max = config.param<double>("global_mapping", "submap_voxel_resolution_max").value_or(p.submap_voxel_resolution);
+  p.submap_voxel_resolution_dmin = config.param<double>("global_mapping", "submap_voxel_resolution_dmin").value_or(p.submap_voxel_resolution_dmin);
+  p.submap_voxel_resolution_dmax = config.param<double>("global_mapping", "submap_voxel_resolution_dmax").value_or(p.submap_voxel_resolution_dmax);
+  p.submap_voxelmap_levels = config.param<int>("global_mapping", "submap_voxelmap_levels").value_or(p.submap_voxelmap_levels);
+  p.submap_voxelmap_scaling_factor = config.param<double>("global_mapping", "submap_voxelmap_scaling_factor").value_or(p.submap_voxelmap_scaling_factor);
+  p.randomsampling_rate = config.param<double>("global_mapping", "randomsampling_rate").value_or(p.randomsampling_rate);
+  p.validate();
+  return p;
+}
+
+RegistrationParams legacy_registration_params(const std::string& path, const RegistrationParams& fallback) {
+  const boost::filesystem::path dir = boost::filesystem::path(path) / "config";
+  std::string filename;
+  if (boost::filesystem::is_regular_file(dir / "config.json")) {
+    const Config index((dir / "config.json").string());
+    filename = index.param<std::string>("global", "config_global_mapping").value_or("");
+  }
+  if (!filename.empty() && boost::filesystem::is_regular_file(dir / filename)) {
+    return read_registration_params(Config((dir / filename).string()));
+  }
+  for (const auto* name : {"config_global_mapping_gpu.json", "config_global_mapping_cpu.json", "config_global_mapping.json"}) {
+    if (boost::filesystem::is_regular_file(dir / name)) {
+      return read_registration_params(Config((dir / name).string()));
+    }
+  }
+  fallback.validate();
+  return fallback;
+}
+
+// Record the actual target voxelmap of each live factor. Counting factors
+// cannot distinguish a sparse selection such as {0, 2} from {0, 1}.
+void collect_matching_costs(
+  const gtsam::NonlinearFactorGraph& graph,
+  const std::vector<SubMap::Ptr>& submaps,
+  gtsam::NonlinearFactorGraph& serializable,
+  GraphMetadata& metadata) {
+  std::map<std::tuple<int, int, std::string>, std::vector<int>> edges;
+  for (const auto& factor : graph) {
+    std::string type;
+    const gtsam_points::GaussianVoxelMap* target = nullptr;
+    if (const auto vgicp = dynamic_cast<const gtsam_points::IntegratedVGICPFactor*>(factor.get())) {
+      type = "vgicp";
+      target = vgicp->get_target().get();
+#ifdef GTSAM_POINTS_USE_CUDA
+    } else if (const auto gpu = dynamic_cast<const gtsam_points::IntegratedVGICPFactorGPU*>(factor.get())) {
+      type = "vgicp_gpu";
+      target = gpu->get_target().get();
+#endif
+    } else if (dynamic_cast<const gtsam_points::IntegratedGICPFactor*>(factor.get())) {
+      type = "gicp";
+    } else {
+      serializable.push_back(factor);
+      continue;
+    }
+    const int first = gtsam::Symbol(factor->keys().at(0)).index();
+    const int second = gtsam::Symbol(factor->keys().at(1)).index();
+    auto& levels = edges[{first, second, type}];
+    if (target) {
+      const auto& pyramid = submaps.at(first)->voxelmaps;
+      const auto it = std::find_if(pyramid.begin(), pyramid.end(), [target](const auto& map) { return map.get() == target; });
+      if (it == pyramid.end()) {
+        throw std::runtime_error("VGICP target does not belong to the submap pyramid");
+      }
+      levels.push_back(std::distance(pyramid.begin(), it));
+    }
+  }
+  for (auto& [key, levels] : edges) {
+    const auto& [first, second, type] = key;
+    std::sort(levels.begin(), levels.end());
+    levels.erase(std::unique(levels.begin(), levels.end()), levels.end());
+    metadata.matching_cost_factors.push_back({type, first, second, std::move(levels)});
+  }
+}
+}  // namespace
+
 GlobalMappingParams::GlobalMappingParams() {
   Config config(GlobalConfig::get_config_path("config_global_mapping"));
 
   enable_imu = config.param<bool>("global_mapping", "enable_imu", true);
   enable_optimization = config.param<bool>("global_mapping", "enable_optimization", true);
+  enable_gravity_factor = config.param<bool>("global_mapping", "enable_gravity_factor").value_or(true);
+  gravity_factor_sigma = config.param<double>("global_mapping", "gravity_factor_sigma").value_or(0.0005);
 
   enable_between_factors = config.param<bool>("global_mapping", "create_between_factors", false);
   between_registration_type = config.param<std::string>("global_mapping", "between_registration_type", "GICP");
   registration_error_factor_type = config.param<std::string>("global_mapping", "registration_error_factor_type", "VGICP");
-  submap_voxel_resolution = config.param<double>("global_mapping", "submap_voxel_resolution", 1.0);
-  submap_voxel_resolution_max = config.param<double>("global_mapping", "submap_voxel_resolution_max", submap_voxel_resolution);
-  submap_voxel_resolution_dmin = config.param<double>("global_mapping", "submap_voxel_resolution_dmin", 5.0);
-  submap_voxel_resolution_dmax = config.param<double>("global_mapping", "submap_voxel_resolution_dmax", 20.0);
-
-  submap_voxelmap_levels = config.param<int>("global_mapping", "submap_voxelmap_levels", 2);
-  submap_voxelmap_scaling_factor = config.param<double>("global_mapping", "submap_voxelmap_scaling_factor", 2.0);
-
-  randomsampling_rate = config.param<double>("global_mapping", "randomsampling_rate", 1.0);
+  static_cast<RegistrationParams&>(*this) = read_registration_params(config);
   max_implicit_loop_distance = config.param<double>("global_mapping", "max_implicit_loop_distance", 100.0);
   min_implicit_loop_overlap = config.param<double>("global_mapping", "min_implicit_loop_overlap", 0.1);
 
@@ -82,6 +163,9 @@ GlobalMappingParams::GlobalMappingParams() {
 GlobalMappingParams::~GlobalMappingParams() {}
 
 GlobalMapping::GlobalMapping(const GlobalMappingParams& params) : params(params) {
+  if (params.enable_gravity_factor && (!std::isfinite(params.gravity_factor_sigma) || params.gravity_factor_sigma <= 0.0)) {
+    throw std::invalid_argument("global_mapping.gravity_factor_sigma must be finite and positive (radians)");
+  }
 #ifndef GTSAM_POINTS_USE_CUDA
   if (params.enable_gpu) {
     logger->error("GPU-based factors cannot be used because GLIM is built without GPU option!!");
@@ -132,7 +216,15 @@ void GlobalMapping::insert_submap(const SubMap::Ptr& submap) {
 
   const int current = submaps.size();
   const int last = current - 1;
-  insert_submap(current, submap);
+  if (registration_sessions.empty()) {
+    params.validate();
+    registration_sessions.push_back({{current, current}, params});
+  }
+  auto& session = registration_sessions.back();
+  session.range.last = current;
+  prepare_submap(submap, session.params);
+  // A map loaded on top of a live session needs a distinct session ID in the viewer.
+  session_id = std::max(session_id, submap->session_id + 1);
 
   gtsam::Pose3 current_T_world_submap = gtsam::Pose3::Identity();
   gtsam::Pose3 last_T_world_submap = gtsam::Pose3::Identity();
@@ -161,11 +253,45 @@ void GlobalMapping::insert_submap(const SubMap::Ptr& submap) {
 
   submap->drop_frame_points();
 
-  if (current == 0) {
-    new_factors->emplace_shared<gtsam_points::LinearDampingFactor>(X(0), 6, params.init_pose_damping_scale);
-  } else {
+  // Release tilt only in the update that adds the first valid gravity factor.
+  gtsam::Pose3AttitudeFactor::shared_ptr gravity_factor;
+  if (params.enable_gravity_factor && params.enable_optimization && submap->gravity) {
+    const auto& local_down = submap->gravity->direction;
+    const Eigen::Vector3d world_down = submap->T_world_origin.linear() * local_down;
+    if (world_down.allFinite() && std::abs(world_down.norm() - 1.0) < 1e-4 && world_down.z() < 0.0) {
+      const auto noise = gtsam::noiseModel::Isotropic::Sigma(2, params.gravity_factor_sigma);
+      gravity_factor = gtsam::make_shared<gtsam::Pose3AttitudeFactor>(X(current), gtsam::Unit3(0, 0, -1), noise, gtsam::Unit3(local_down));
+    } else {
+      logger->warn("Skipping invalid or inverted gravity direction for submap {}", current);
+    }
+  }
+
+  gtsam::FactorIndices remove_factors;
+  if (current == 0 && !gravity_factor) {
+    auto damping = gtsam::make_shared<gtsam_points::LinearDampingFactor>(X(0), 6, params.init_pose_damping_scale);
+    initial_pose_damping = damping;
+    new_factors->push_back(damping);
+    logger->info("No initial gravity factor, using six-axis pose damping");
+  }
+  if (current > 0) {
     new_factors->add(*create_between_factors(current));
     new_factors->add(*create_matching_cost_factors(current));
+  }
+  if (gravity_factor) {
+    if (const auto damping = initial_pose_damping.lock()) {
+      // Look up the exact factor, since callbacks can change the insertion order.
+      const auto& graph = isam2->getFactorsUnsafe();
+      const auto it = std::find(graph.begin(), graph.end(), damping);
+      if (it != graph.end()) {
+        remove_factors.push_back(std::distance(graph.begin(), it));
+      }
+    }
+    if (current == 0 || !remove_factors.empty()) {
+      const auto reference = current == 0 ? current_T_world_submap : isam2->calculateEstimate<gtsam::Pose3>(X(0));
+      new_factors->emplace_shared<Pose3GaugeFactor>(X(0), reference, gtsam::noiseModel::Isotropic::Precision(4, params.init_pose_damping_scale));
+      logger->info("Anchoring first submap position and heading, using gravity for tilt from submap {}", current);
+    }
+    new_factors->push_back(gravity_factor);
   }
 
   if (params.enable_imu) {
@@ -221,7 +347,10 @@ void GlobalMapping::insert_submap(const SubMap::Ptr& submap) {
   logger->debug("|new_factors|={} |new_values|={}", new_factors->size(), new_values->size());
 
   Callbacks::on_smoother_update(*isam2, *new_factors, *new_values);
-  auto result = update_isam2(*new_factors, *new_values);
+  auto result = update_isam2(*new_factors, *new_values, remove_factors);
+  if (!remove_factors.empty()) {
+    initial_pose_damping.reset();
+  }
   Callbacks::on_smoother_update_result(*isam2, result);
 
   new_values.reset(new gtsam::Values);
@@ -232,21 +361,22 @@ void GlobalMapping::insert_submap(const SubMap::Ptr& submap) {
   Callbacks::on_update_submaps(submaps);
 }
 
-void GlobalMapping::insert_submap(int current, const SubMap::Ptr& submap) {
+void GlobalMapping::prepare_submap(const SubMap::Ptr& submap, const RegistrationParams& registration) {
   submap->voxelmaps.clear();
 
   // Adaptively determine the voxel resolution based on the median distance
   const int max_scan_count = 256;
   const double dist_median = gtsam_points::median_distance(submap->frame, max_scan_count);
-  const double p = std::max(0.0, std::min(1.0, (dist_median - params.submap_voxel_resolution_dmin) / (params.submap_voxel_resolution_dmax - params.submap_voxel_resolution_dmin)));
-  const double base_resolution = params.submap_voxel_resolution + p * (params.submap_voxel_resolution_max - params.submap_voxel_resolution);
+  const auto dmin = registration.submap_voxel_resolution_dmin;
+  const double p = std::clamp((dist_median - dmin) / (registration.submap_voxel_resolution_dmax - dmin), 0.0, 1.0);
+  const double base_resolution = registration.submap_voxel_resolution + p * (registration.submap_voxel_resolution_max - registration.submap_voxel_resolution);
 
   // Create frame and voxelmaps
   gtsam_points::PointCloud::ConstPtr subsampled_submap;
-  if (params.randomsampling_rate > 0.99) {
+  if (registration.randomsampling_rate > 0.99) {
     subsampled_submap = submap->frame;
   } else {
-    subsampled_submap = gtsam_points::random_sampling(submap->frame, params.randomsampling_rate, mt);
+    subsampled_submap = gtsam_points::random_sampling(submap->frame, registration.randomsampling_rate, mt);
   }
 
 #ifdef GTSAM_POINTS_USE_CUDA
@@ -255,14 +385,14 @@ void GlobalMapping::insert_submap(int current, const SubMap::Ptr& submap) {
   }
 
   if (params.enable_gpu) {
-    if (params.randomsampling_rate > 0.99) {
+    if (registration.randomsampling_rate > 0.99) {
       subsampled_submap = submap->frame;
     } else {
       subsampled_submap = gtsam_points::PointCloudGPU::clone(*subsampled_submap);
     }
 
-    for (int i = 0; i < params.submap_voxelmap_levels; i++) {
-      const double resolution = base_resolution * std::pow(params.submap_voxelmap_scaling_factor, i);
+    for (int i = 0; i < registration.submap_voxelmap_levels; i++) {
+      const double resolution = base_resolution * std::pow(registration.submap_voxelmap_scaling_factor, i);
       auto voxelmap = std::make_shared<gtsam_points::GaussianVoxelMapGPU>(resolution);
       voxelmap->insert(*submap->frame);
       submap->voxelmaps.push_back(voxelmap);
@@ -271,8 +401,8 @@ void GlobalMapping::insert_submap(int current, const SubMap::Ptr& submap) {
 #endif
 
   if (submap->voxelmaps.empty()) {
-    for (int i = 0; i < params.submap_voxelmap_levels; i++) {
-      const double resolution = base_resolution * std::pow(params.submap_voxelmap_scaling_factor, i);
+    for (int i = 0; i < registration.submap_voxelmap_levels; i++) {
+      const double resolution = base_resolution * std::pow(registration.submap_voxelmap_scaling_factor, i);
       auto voxelmap = std::make_shared<gtsam_points::GaussianVoxelMapCPU>(resolution);
       voxelmap->insert(*subsampled_submap);
       submap->voxelmaps.push_back(voxelmap);
@@ -454,12 +584,12 @@ void GlobalMapping::merge_sessions(const SessionMergeOptions& options) {
     return;
   }
 
-  gtsam::NonlinearFactorGraph source_factors = *new_factors;
-  gtsam::Values source_values = *new_values;
-
   try {
+    // iSAM2 keeps a null slot after replacing the startup damping. Compact
+    // the snapshot without changing the live optimizer's factor indices.
+    const auto target_factors = filter_factors_by_keys(isam2->getFactorsUnsafe(), {});
     auto next_candidate =
-      build_session_merge_candidate(isam2->getFactorsUnsafe(), isam2->calculateEstimate(), source_factors, source_values, committed_submap_count, submaps.size(), options);
+      build_session_merge_candidate(target_factors, isam2->calculateEstimate(), *new_factors, *new_values, committed_submap_count, submaps.size(), options, registration_sessions);
 
     candidate = std::make_unique<CandidateGraph>(std::move(next_candidate));
     logger->info(
@@ -597,6 +727,9 @@ std::shared_ptr<gtsam::NonlinearFactorGraph> GlobalMapping::create_matching_cost
   double squared_max_implicit_loop_distance = params.max_implicit_loop_distance * params.max_implicit_loop_distance;
 
   for (int i = 0; i < current; i++) {
+    if (is_pruned(i)) {
+      continue;
+    }
     const double squared_dist = (submaps[i]->T_world_origin.translation() - current_submap->T_world_origin.translation()).squaredNorm();
     if (squared_dist > squared_max_implicit_loop_distance) {
       continue;
@@ -680,7 +813,10 @@ gtsam::ISAM2Params GlobalMapping::create_isam2_params() const {
   return isam2_params;
 }
 
-gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2(const gtsam::NonlinearFactorGraph& new_factors, const gtsam::Values& new_values) {
+gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2(
+  const gtsam::NonlinearFactorGraph& new_factors,
+  const gtsam::Values& new_values,
+  const gtsam::FactorIndices& remove_factors) {
   gtsam_points::ISAM2ResultExt result;
 
   gtsam::Key indeterminant_nearby_key = 0;
@@ -689,7 +825,7 @@ gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2(const gtsam::NonlinearF
     auto arena = static_cast<tbb::task_arena*>(tbb_task_arena.get());
     arena->execute([&] {
 #endif
-      result = isam2->update(new_factors, new_values);
+      result = isam2->update(new_factors, new_values, remove_factors);
 #ifdef GTSAM_USE_TBB
     });
 #endif
@@ -710,7 +846,8 @@ gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2(const gtsam::NonlinearF
     logger->warn("insert a damping factor at {} to prevent corruption", std::string(gtsam::Symbol(indeterminant_nearby_key)));
 
     gtsam::Values values = isam2->getLinearizationPoint();
-    gtsam::NonlinearFactorGraph factors = isam2->getFactorsUnsafe();
+    // Removed factors leave empty slots that must not enter a fresh optimizer.
+    auto factors = filter_factors_by_keys(isam2->getFactorsUnsafe(), {});
     factors.emplace_shared<gtsam_points::LinearDampingFactor>(indeterminant_nearby_key, 6, 1e3);
 
     const auto isam2_params = create_isam2_params();
@@ -741,6 +878,10 @@ void GlobalMapping::save(const std::string& path) {
   const auto pruned_keys = collect_submap_state_keys(submap_ranges_to_ids(pruned_ranges));
   const auto active_factors = filter_factors_by_keys(isam2->getFactorsUnsafe(), pruned_keys);
   const auto active_values = filter_values_by_keys(isam2->calculateEstimate(), pruned_keys);
+  const bool external_artifact_writer = static_cast<bool>(Callbacks::save_map_artifacts);
+  Eigen::Isometry3d T_map_graph = Eigen::Isometry3d::Identity();
+  gtsam::NonlinearFactorGraph serializable_factors;
+  std::ostringstream graph_text;
   try {
     validate_factor_keys(active_factors, active_values);
     select_pose_gauge_anchor_key(find_pose_gauge_anchors(active_factors));
@@ -749,29 +890,32 @@ void GlobalMapping::save(const std::string& path) {
         throw std::runtime_error("active submap pose is missing: X" + std::to_string(i));
       }
     }
+    GraphMetadata metadata;
+    metadata.num_submaps = submaps.size();
+    metadata.num_all_frames = std::accumulate(submaps.begin(), submaps.end(), 0, [](int sum, const SubMap::ConstPtr& submap) { return sum + submap->frames.size(); });
+    metadata.num_active_frames = count_active_frames();
+    metadata.pruned_ranges = pruned_ranges;
+    metadata.registration_sessions = registration_sessions;
+    collect_matching_costs(active_factors, submaps, serializable_factors, metadata);
+    write_graph_metadata(graph_text, metadata);
   } catch (const std::exception& e) {
     logger->error("cannot save inconsistent graph: {}", e.what());
     return;
   }
 
-  gtsam::NonlinearFactorGraph serializable_factors;
-  std::unordered_map<std::string, gtsam::NonlinearFactor::shared_ptr> matching_cost_factors;
-
-  for (const auto& factor : active_factors) {
-    bool serializable = !dynamic_cast<gtsam_points::IntegratedMatchingCostFactor*>(factor.get())
-#ifdef GTSAM_POINTS_USE_CUDA
-                        && !dynamic_cast<gtsam_points::IntegratedVGICPFactorGPU*>(factor.get())
-#endif
-      ;
-
-    if (serializable) {
-      serializable_factors.push_back(factor);
-    } else {
-      const gtsam::Symbol symbol0(factor->keys()[0]);
-      const gtsam::Symbol symbol1(factor->keys()[1]);
-      const std::string key = std::to_string(symbol0.index()) + "_" + std::to_string(symbol1.index());
-
-      matching_cost_factors[key] = factor;
+  if (external_artifact_writer) {
+    bool saved = false;
+    Callbacks::save_map_artifacts(path, *export_submaps(), saved);
+    if (!saved) {
+      logger->error("cannot save map artifacts to {}", path);
+      return;
+    }
+  } else {
+    try {
+      T_map_graph = read_map_artifact_transform(path);
+    } catch (const std::exception& e) {
+      logger->error("cannot read map artifact frame in {}: {}", path, e.what());
+      return;
     }
   }
 
@@ -779,63 +923,29 @@ void GlobalMapping::save(const std::string& path) {
   serializeToBinaryFile(serializable_factors, path + "/graph.bin");
   serializeToBinaryFile(active_values, path + "/values.bin");
 
-  GraphMetadata metadata;
-  metadata.num_submaps = submaps.size();
-  metadata.num_all_frames = std::accumulate(submaps.begin(), submaps.end(), 0, [](int sum, const SubMap::ConstPtr& submap) { return sum + submap->frames.size(); });
-  metadata.num_active_frames = count_active_frames();
-  metadata.pruned_ranges = pruned_ranges;
-  metadata.matching_cost_factors.reserve(matching_cost_factors.size());
-  for (const auto& factor : matching_cost_factors) {
-    std::string type;
-
-    if (dynamic_cast<gtsam_points::IntegratedGICPFactor*>(factor.second.get())) {
-      type = "gicp";
-    } else if (dynamic_cast<gtsam_points::IntegratedVGICPFactor*>(factor.second.get())) {
-      type = "vgicp";
-    }
-#ifdef GTSAM_POINTS_USE_CUDA
-    else if (dynamic_cast<gtsam_points::IntegratedVGICPFactorGPU*>(factor.second.get())) {
-      type = "vgicp_gpu";
-    }
-#endif
-
-    gtsam::Symbol symbol0(factor.second->keys()[0]);
-    gtsam::Symbol symbol1(factor.second->keys()[1]);
-    metadata.matching_cost_factors.push_back({type, static_cast<int>(symbol0.index()), static_cast<int>(symbol1.index())});
+  std::ofstream ofs(path + "/graph.txt");
+  ofs << graph_text.str();
+  ofs.close();
+  if (!ofs) {
+    throw std::runtime_error("failed to write " + path + "/graph.txt");
   }
 
-  std::ofstream ofs(path + "/graph.txt");
-  write_graph_metadata(ofs, metadata);
-
   std::ofstream odom_lidar_ofs(path + "/odom_lidar.txt");
-  std::ofstream traj_lidar_ofs(path + "/traj_lidar.txt");
-
   std::ofstream odom_imu_ofs(path + "/odom_imu.txt");
-  std::ofstream traj_imu_ofs(path + "/traj_imu.txt");
-
-  const auto write_tum_frame = [](std::ofstream& ofs, const double stamp, const Eigen::Isometry3d& pose) {
-    const Eigen::Quaterniond quat(pose.linear());
-    const Eigen::Vector3d trans(pose.translation());
-    ofs << boost::format("%.9f %.6f %.6f %.6f %.6f %.6f %.6f %.6f") % stamp % trans.x() % trans.y() % trans.z() % quat.x() % quat.y() % quat.z() % quat.w() << std::endl;
-  };
+  std::ofstream traj_lidar_ofs, traj_imu_ofs;
+  if (!external_artifact_writer) {
+    traj_lidar_ofs.open(path + "/traj_lidar.txt");
+    traj_imu_ofs.open(path + "/traj_imu.txt");
+  }
 
   for (int i = 0; i < submaps.size(); i++) {
     if (!is_pruned(i)) {
       for (const auto& frame : submaps[i]->odom_frames) {
-        write_tum_frame(odom_lidar_ofs, frame->stamp, frame->T_world_lidar);
-        write_tum_frame(odom_imu_ofs, frame->stamp, frame->T_world_imu);
+        write_tum_pose(odom_lidar_ofs, frame->stamp, frame->T_world_lidar);
+        write_tum_pose(odom_imu_ofs, frame->stamp, frame->T_world_imu);
       }
-
-      const Eigen::Isometry3d T_world_endpoint_L = submaps[i]->T_world_origin * submaps[i]->T_origin_endpoint_L;
-      const Eigen::Isometry3d T_odom_lidar0 = submaps[i]->frames.front()->T_world_lidar;
-      const Eigen::Isometry3d T_odom_imu0 = submaps[i]->frames.front()->T_world_imu;
-
-      for (const auto& frame : submaps[i]->frames) {
-        const Eigen::Isometry3d T_world_imu = T_world_endpoint_L * T_odom_imu0.inverse() * frame->T_world_imu;
-        const Eigen::Isometry3d T_world_lidar = T_world_imu * frame->T_lidar_imu.inverse();
-
-        write_tum_frame(traj_imu_ofs, frame->stamp, T_world_imu);
-        write_tum_frame(traj_lidar_ofs, frame->stamp, T_world_lidar);
+      if (!external_artifact_writer) {
+        write_submap_trajectories(traj_imu_ofs, traj_lidar_ofs, *submaps[i], T_map_graph * submaps[i]->T_world_origin);
       }
     }
 
@@ -847,73 +957,25 @@ void GlobalMapping::save(const std::string& path) {
   GlobalConfig::instance()->dump(path + "/config");
 }
 
-gtsam_points::PointCloud::Ptr GlobalMapping::export_points() {
+std::optional<std::vector<ExportSubMap>> GlobalMapping::export_submaps() const {
   if (edit_state != GraphEditState::IDLE) {
-    logger->error("cannot export points while graph editing is in progress");
-    return nullptr;
+    logger->error("cannot export while graph editing is in progress");
+    return std::nullopt;
   }
 
-  auto merged = std::make_shared<gtsam_points::PointCloudCPU>();
-
-  size_t total_points = 0;
+  std::vector<ExportSubMap> result;
+  result.reserve(submaps.size());
   for (int i = 0; i < submaps.size(); i++) {
-    const auto& submap = submaps[i];
-    if (is_pruned(i)) {
-      continue;
-    }
-    if (!submap || !submap->frame) {
-      continue;
-    }
-    total_points += submap->frame->size();
-  }
-
-  std::vector<Eigen::Vector4d> points;
-  points.reserve(total_points);
-
-  bool export_intensities = true;
-  for (int i = 0; i < submaps.size(); i++) {
-    const auto& submap = submaps[i];
-    if (is_pruned(i)) {
-      continue;
-    }
-    if (!submap || !submap->frame || !submap->frame->has_intensities()) {
-      export_intensities = false;
-      break;
+    if (!is_pruned(i) && submaps[i]) {
+      result.push_back({submaps[i], submaps[i]->T_world_origin});
     }
   }
+  return result;
+}
 
-  std::vector<double> intensities;
-  if (export_intensities) {
-    intensities.reserve(total_points);
-  }
-
-  for (int submap_id = 0; submap_id < submaps.size(); submap_id++) {
-    const auto& submap = submaps[submap_id];
-    if (is_pruned(submap_id)) {
-      continue;
-    }
-    if (!submap || !submap->frame) {
-      continue;
-    }
-
-    for (int i = 0; i < submap->frame->size(); i++) {
-      const Eigen::Vector4d point = submap->T_world_origin * submap->frame->points[i];
-      points.push_back(point);
-
-      if (export_intensities) {
-        intensities.push_back(submap->frame->intensities[i]);
-      }
-    }
-  }
-
-  if (!points.empty()) {
-    merged->add_points(points);
-    if (export_intensities) {
-      merged->add_intensities(intensities);
-    }
-  }
-
-  return merged;
+gtsam_points::PointCloud::Ptr GlobalMapping::export_points() {
+  const auto snapshot = export_submaps();
+  return snapshot ? collect_export_points(*snapshot) : nullptr;
 }
 
 bool GlobalMapping::load(const std::string& path) {
@@ -931,6 +993,9 @@ bool GlobalMapping::load(const std::string& path) {
   GraphMetadata metadata;
   try {
     metadata = parse_graph_metadata(ifs);
+    if (metadata.registration_sessions.empty() && metadata.num_submaps > 0) {
+      metadata.registration_sessions.push_back({{0, metadata.num_submaps - 1}, legacy_registration_params(path, params)});
+    }
   } catch (const std::exception& e) {
     logger->error("failed to parse {}/graph.txt: {}", path, e.what());
     return false;
@@ -953,46 +1018,13 @@ bool GlobalMapping::load(const std::string& path) {
     submap->id += start_from_frame_id;
     submap->session_id = session_id;
 
-    // Adaptively determine the voxel resolution based on the median distance
-    const int max_scan_count = 256;
-    const double dist_median = gtsam_points::median_distance(submap->frame, max_scan_count);
-    const double p =
-      std::max(0.0, std::min(1.0, (dist_median - params.submap_voxel_resolution_dmin) / (params.submap_voxel_resolution_dmax - params.submap_voxel_resolution_dmin)));
-    const double base_resolution = params.submap_voxel_resolution + p * (params.submap_voxel_resolution_max - params.submap_voxel_resolution);
-
-    gtsam_points::PointCloud::Ptr subsampled_submap;
-    if (params.randomsampling_rate > 0.99) {
-      subsampled_submap = submap->frame;
-    } else {
-      subsampled_submap = gtsam_points::random_sampling(submap->frame, params.randomsampling_rate, mt);
+    const auto& session = registration_session_for(metadata.registration_sessions, i);
+    if (i == session.range.first) {
+      // Sampling starts from the same seed regardless of merge order. Even
+      // pruned submaps are visited to preserve sampling of later frames.
+      mt.seed();
     }
-
-    submaps.push_back(submap);
-    submaps.back()->voxelmaps.clear();
-    subsampled_submaps.push_back(subsampled_submap);
-
-    if (params.enable_gpu) {
-#ifdef GTSAM_POINTS_USE_CUDA
-      subsampled_submaps.back() = gtsam_points::PointCloudGPU::clone(*subsampled_submaps.back());
-
-      for (int j = 0; j < params.submap_voxelmap_levels; j++) {
-        const double resolution = base_resolution * std::pow(params.submap_voxelmap_scaling_factor, j);
-        auto voxelmap = std::make_shared<gtsam_points::GaussianVoxelMapGPU>(resolution);
-        voxelmap->insert(*subsampled_submaps.back());
-        submaps.back()->voxelmaps.push_back(voxelmap);
-      }
-#else
-      logger->warn("GPU is enabled for global_mapping but gtsam_points was built without CUDA!!");
-#endif
-    } else {
-      for (int j = 0; j < params.submap_voxelmap_levels; j++) {
-        const double resolution = base_resolution * std::pow(params.submap_voxelmap_scaling_factor, j);
-        auto voxelmap = std::make_shared<gtsam_points::GaussianVoxelMapCPU>(resolution);
-        voxelmap->insert(*subsampled_submaps.back());
-        submaps.back()->voxelmaps.push_back(voxelmap);
-      }
-    }
-
+    prepare_submap(submap, session.params);
     Callbacks::on_insert_submap(submap);
   }
 
@@ -1012,6 +1044,12 @@ bool GlobalMapping::load(const std::string& path) {
       metadata.num_active_frames,
       loaded_active_frames);
     return false;
+  }
+
+  for (auto session : metadata.registration_sessions) {
+    session.range.first += start_from_frame_id;
+    session.range.last += start_from_frame_id;
+    registration_sessions.push_back(session);
   }
 
   if (start_from_frame_id == 0) {
@@ -1076,9 +1114,10 @@ bool GlobalMapping::load(const std::string& path) {
     logger->info("removed {} prior factors", std::distance(remove_loc, loaded_graph.end()));
     loaded_graph.erase(remove_loc, loaded_graph.end());
 
-    logger->info("removing prior factors");
-    remove_loc =
-      std::remove_if(loaded_graph.begin(), loaded_graph.end(), [](const auto& factor) { return dynamic_cast<gtsam::PriorFactor<gtsam::Pose3>*>(factor.get()) != nullptr; });
+    logger->info("removing source pose anchors");
+    remove_loc = std::remove_if(loaded_graph.begin(), loaded_graph.end(), [](const auto& factor) {
+      return dynamic_cast<const gtsam::PriorFactor<gtsam::Pose3>*>(factor.get()) || dynamic_cast<const Pose3GaugeFactor*>(factor.get());
+    });
     logger->info("removed {} prior factors", std::distance(remove_loc, loaded_graph.end()));
     loaded_graph.erase(remove_loc, loaded_graph.end());
 
@@ -1115,21 +1154,27 @@ bool GlobalMapping::load(const std::string& path) {
     if (type == "gicp") {
       graph.emplace_shared<gtsam_points::IntegratedGICPFactor>(X(first), X(second), submaps[first]->frame, submaps[second]->frame);
     } else if (type == "vgicp" || type == "vgicp_gpu") {
+      const auto& pyramid = submaps[first]->voxelmaps;
+      auto levels = factor.levels;
+      if (levels.empty()) {
+        levels.resize(pyramid.size());
+        std::iota(levels.begin(), levels.end(), 0);
+      }
       if (params.enable_gpu) {
 #ifdef GTSAM_POINTS_USE_CUDA
         const auto stream_buffer = std::any_cast<std::shared_ptr<gtsam_points::StreamTempBufferRoundRobin>>(stream_buffer_roundrobin)->get_stream_buffer();
         const auto& stream = stream_buffer.first;
         const auto& buffer = stream_buffer.second;
 
-        for (const auto& voxelmap : submaps[first]->voxelmaps) {
-          graph.emplace_shared<gtsam_points::IntegratedVGICPFactorGPU>(X(first), X(second), voxelmap, subsampled_submaps[second], stream, buffer);
+        for (int level : levels) {
+          graph.emplace_shared<gtsam_points::IntegratedVGICPFactorGPU>(X(first), X(second), pyramid.at(level), subsampled_submaps[second], stream, buffer);
         }
 #else
         logger->warn("GPU is enabled but gtsam_points was built without CUDA!!");
 #endif
       } else {
-        for (const auto& voxelmap : submaps[first]->voxelmaps) {
-          graph.emplace_shared<gtsam_points::IntegratedVGICPFactor>(X(first), X(second), voxelmap, subsampled_submaps[second]);
+        for (int level : levels) {
+          graph.emplace_shared<gtsam_points::IntegratedVGICPFactor>(X(first), X(second), pyramid.at(level), subsampled_submaps[second]);
         }
       }
     } else {
@@ -1262,7 +1307,8 @@ std::pair<gtsam::NonlinearFactorGraph, gtsam::Values> GlobalMapping::recover_gra
       new_values.insert(X(i), T_world_origin);
     }
 
-    const bool has_active_next = i + 1 < submaps.size() && !is_pruned(i + 1) && submaps[i]->session_id == submaps[i + 1]->session_id;
+    const auto& recording = registration_session_for(registration_sessions, i).range;
+    const bool has_active_next = i < recording.last && !is_pruned(i + 1);
     if (has_active_next && connectivity_map[X(i)].count(X(i + 1)) == 0) {
       logger->warn("X{} -> X{} is missing", i, i + 1);
 
@@ -1278,7 +1324,7 @@ std::pair<gtsam::NonlinearFactorGraph, gtsam::Values> GlobalMapping::recover_gra
     const gtsam::imuBias::ConstantBias imu_biasR(submap->frames.back()->imu_bias);
     const auto [v_origin_imuL, v_origin_imuR] = submap->endpoint_velocities_in_origin();
 
-    const bool has_previous_in_session = i > 0 && submaps[i - 1]->session_id == submap->session_id;
+    const bool has_previous_in_session = i > recording.first;
     if (has_previous_in_session) {
       if (!values.exists(E(i * 2))) {
         logger->warn("E{} is missing", i * 2);

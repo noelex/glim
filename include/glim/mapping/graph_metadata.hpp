@@ -78,6 +78,27 @@ int count_submaps(const std::vector<SubmapRange>& ranges);
  */
 bool is_submap_pruned(const std::vector<uint8_t>& mask, int submap_id);
 
+/// Parameters needed to rebuild a submap's full registration pyramid.
+struct RegistrationParams {
+  double submap_voxel_resolution = 1.0;
+  double submap_voxel_resolution_max = 1.0;
+  double submap_voxel_resolution_dmin = 5.0;
+  double submap_voxel_resolution_dmax = 20.0;
+  int submap_voxelmap_levels = 2;
+  double submap_voxelmap_scaling_factor = 2.0;
+  double randomsampling_rate = 1.0;
+
+  void validate() const;
+};
+
+/// An original recording, including archived submaps that were later pruned.
+struct RegistrationSession {
+  SubmapRange range;
+  RegistrationParams params;
+};
+
+const RegistrationSession& registration_session_for(const std::vector<RegistrationSession>& sessions, int submap_id);
+
 /**
  * @brief Serialized matching-cost factor descriptor
  */
@@ -86,7 +107,9 @@ struct MatchingCostRecord {
   int first;         ///< First submap ID
   int second;        ///< Second submap ID
 
-  bool operator==(const MatchingCostRecord& other) const { return type == other.type && first == other.first && second == other.second; }
+  std::vector<int> levels;  ///< Active zero-based VGICP levels of the first (target) submap. Empty means legacy/all.
+
+  bool operator==(const MatchingCostRecord& other) const { return type == other.type && first == other.first && second == other.second && levels == other.levels; }
 };
 
 /**
@@ -98,6 +121,7 @@ struct GraphMetadata {
   int num_active_frames = 0;                              ///< Frames belonging to active submaps
   std::vector<SubmapRange> pruned_ranges;                 ///< Canonical pruned submap ranges
   std::vector<MatchingCostRecord> matching_cost_factors;  ///< Active matching-cost factor records
+  std::vector<RegistrationSession> registration_sessions;  ///< Original recording boundaries, independent of viewer session IDs
 };
 
 /**

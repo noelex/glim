@@ -1,11 +1,15 @@
 #include <glim/mapping/graph_edit.hpp>
+#include <glim/mapping/pose3_gauge_factor.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
 #include <gtsam/inference/Symbol.h>
+#include <gtsam/navigation/AttitudeFactor.h>
 #include <gtsam/nonlinear/PriorFactor.h>
 #include <gtsam/slam/BetweenFactor.h>
 
@@ -16,6 +20,55 @@ namespace {
 
 bool is_pose_key(const gtsam::Key key) {
   return gtsam::Symbol(key).chr() == 'x';
+}
+
+// A previously merged map can contain several gravity weights. Prefer the
+// joining submap, then the closest surviving observation in submap order.
+std::optional<double> gravity_sigma_near(
+  const gtsam::NonlinearFactorGraph& factors,
+  gtsam::Key endpoint,
+  const std::vector<RegistrationSession>& sessions) {
+  const auto* session = sessions.empty() ? nullptr : &registration_session_for(sessions, gtsam::Symbol(endpoint).index());
+  std::optional<double> sigma;
+  gtsam::Key closest = 0;
+  const auto distance = [endpoint](gtsam::Key key) { return key > endpoint ? key - endpoint : endpoint - key; };
+  for (const auto& factor : factors) {
+    const auto gravity = dynamic_cast<const gtsam::Pose3AttitudeFactor*>(factor.get());
+    if (!gravity || !is_pose_key(gravity->key()) || !gravity->nRef().unitVector().isApprox(-gtsam::Vector3::UnitZ())) {
+      continue;
+    }
+    const auto noise = dynamic_cast<const gtsam::noiseModel::Isotropic*>(gravity->noiseModel().get());
+    if (!noise || !std::isfinite(noise->sigma()) || noise->sigma() <= 0.0) {
+      continue;
+    }
+    const auto key = gravity->key();
+    const int id = gtsam::Symbol(key).index();
+    if (session && (id < session->range.first || id > session->range.last)) {
+      continue;
+    }
+    if (!sigma || distance(key) < distance(closest) || (distance(key) == distance(closest) && key < closest)) {
+      sigma = noise->sigma();
+      closest = key;
+    }
+  }
+  return sigma;
+}
+
+gtsam::NonlinearFactor::shared_ptr adjust_merge_tilt(
+  const gtsam::BetweenFactor<gtsam::Pose3>& merge,
+  const gtsam::Pose3& world_pose2,
+  const gtsam::noiseModel::Gaussian& noise,
+  double target_sigma,
+  double source_sigma) {
+  // BetweenFactor expresses its rotation error in key2's local tangent frame.
+  // Project world Z into that frame after alignment, including for reversed edges.
+  const gtsam::Vector3 up = world_pose2.rotation().unrotate(gtsam::Vector3::UnitZ()).normalized();
+  gtsam::Matrix6 keep = gtsam::Matrix6::Identity();
+  keep.topLeftCorner<3, 3>() = up * up.transpose();
+  const double tilt_variance = 2.0 * (target_sigma * target_sigma + source_sigma * source_sigma);
+  const gtsam::Matrix6 covariance = keep * noise.covariance() * keep.transpose() + tilt_variance * (gtsam::Matrix6::Identity() - keep);
+  return gtsam::make_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
+    merge.key1(), merge.key2(), merge.measured(), gtsam::noiseModel::Gaussian::Covariance(covariance, false));
 }
 
 class KeyComponents {
@@ -134,6 +187,12 @@ std::vector<PoseGaugeAnchor> find_pose_gauge_anchors(const gtsam::NonlinearFacto
       continue;
     }
 
+    const auto gauge = dynamic_cast<const Pose3GaugeFactor*>(factor.get());
+    if (gauge && is_pose_key(gauge->key())) {
+      anchors.push_back({PoseGaugeAnchor::Type::POSITION_HEADING, gauge->key(), {}, gauge->noiseModel(), {}});
+      continue;
+    }
+
     const auto damping = dynamic_cast<const gtsam_points::LinearDampingFactor*>(factor.get());
     if (damping && damping->keys().size() == 1 && is_pose_key(damping->keys().front())) {
       // LinearContainerFactor::dim() is always one for Hessian-backed factors,
@@ -152,7 +211,7 @@ std::vector<PoseGaugeAnchor> find_pose_gauge_anchors(const gtsam::NonlinearFacto
 
 gtsam::Key select_pose_gauge_anchor_key(const std::vector<PoseGaugeAnchor>& anchors) {
   if (anchors.empty()) {
-    throw std::invalid_argument("no full pose gauge anchor found");
+    throw std::invalid_argument("no pose gauge anchor found");
   }
 
   return std::min_element(anchors.begin(), anchors.end(), [](const auto& lhs, const auto& rhs) { return gtsam::Symbol(lhs.key).index() < gtsam::Symbol(rhs.key).index(); })->key;
@@ -164,6 +223,20 @@ void ensure_pose_gauge_anchor(
   const std::vector<PoseGaugeAnchor>& original_anchors,
   const std::vector<int>& active_target_submaps) {
   const auto primary_key = select_pose_gauge_anchor_key(original_anchors);
+  const bool has_gravity = std::any_of(candidate_factors.begin(), candidate_factors.end(), [](const auto& factor) {
+    const auto attitude = dynamic_cast<const gtsam::Pose3AttitudeFactor*>(factor.get());
+    return attitude && is_pose_key(attitude->key());
+  });
+  // Pruning can remove the last tilt observation even if a previously transferred anchor survives.
+  if (!has_gravity) {
+    for (auto& factor : candidate_factors) {
+      const auto gauge = dynamic_cast<const Pose3GaugeFactor*>(factor.get());
+      if (gauge && gauge->key() == primary_key) {
+        const double sigma = gauge->noiseModel()->sigmas()[0];
+        factor = gtsam::make_shared<gtsam_points::LinearDampingFactor>(primary_key, 6, 1.0 / (sigma * sigma));
+      }
+    }
+  }
   const auto candidate_anchors = find_pose_gauge_anchors(candidate_factors);
   const bool primary_anchor_exists = std::any_of(candidate_anchors.begin(), candidate_anchors.end(), [primary_key](const auto& anchor) { return anchor.key == primary_key; });
   if (primary_anchor_exists) {
@@ -193,6 +266,13 @@ void ensure_pose_gauge_anchor(
       // GlobalMapping treats Pose3 priors as gauge constraints, so preserve
       // their strength while anchoring the new pose at its current estimate.
       candidate_factors.emplace_shared<gtsam::PriorFactor<gtsam::Pose3>>(target_key, candidate_values.at<gtsam::Pose3>(target_key), anchor.noise_model);
+    } else if (anchor.type == PoseGaugeAnchor::Type::POSITION_HEADING) {
+      if (has_gravity) {
+        candidate_factors.emplace_shared<Pose3GaugeFactor>(target_key, candidate_values.at<gtsam::Pose3>(target_key), anchor.noise_model);
+      } else {
+        const double sigma = anchor.noise_model->sigmas()[0];
+        candidate_factors.emplace_shared<gtsam_points::LinearDampingFactor>(target_key, 6, 1.0 / (sigma * sigma));
+      }
     } else {
       candidate_factors.emplace_shared<gtsam_points::LinearDampingFactor>(target_key, anchor.damping_diagonal);
     }
@@ -266,7 +346,8 @@ CandidateGraph build_session_merge_candidate(
   const gtsam::Values& source_values,
   const int source_begin,
   const int total_submaps,
-  const SessionMergeOptions& options) {
+  const SessionMergeOptions& options,
+  const std::vector<RegistrationSession>& sessions) {
   if (source_begin <= 0 || source_begin >= total_submaps) {
     throw std::invalid_argument("session merge candidate requires non-empty target and source sessions");
   }
@@ -352,9 +433,18 @@ CandidateGraph build_session_merge_candidate(
 
   candidate.factors = filter_factors_by_keys(target_factors, pruned_keys);
   candidate.values = filter_values_by_keys(target_values, pruned_keys);
-  candidate.factors.add(filter_factors_by_keys(source_factors, pruned_keys));
+  const auto filtered_source_factors = filter_factors_by_keys(source_factors, pruned_keys);
+  const auto target_sigma = gravity_sigma_near(candidate.factors, target_key, sessions);
+  const auto source_sigma = gravity_sigma_near(filtered_source_factors, source_key, sessions);
+  candidate.factors.add(filtered_source_factors);
   candidate.values.insert(transformed_source_values);
-  candidate.factors.push_back(options.merge_factor);
+  const auto noise = dynamic_cast<const gtsam::noiseModel::Gaussian*>(merge_factor->noiseModel().get());
+  if (target_sigma && source_sigma && noise && !noise->isConstrained()) {
+    const auto& world_pose2 = candidate.values.at<gtsam::Pose3>(merge_factor->key2());
+    candidate.factors.push_back(adjust_merge_tilt(*merge_factor, world_pose2, *noise, *target_sigma, *source_sigma));
+  } else {
+    candidate.factors.push_back(options.merge_factor);
+  }
 
   ensure_pose_gauge_anchor(candidate.factors, candidate.values, original_anchors, active_target_submaps);
   const auto anchor_key = select_pose_gauge_anchor_key(find_pose_gauge_anchors(candidate.factors));

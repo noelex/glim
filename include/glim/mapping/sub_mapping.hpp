@@ -29,6 +29,9 @@ public:
   bool enable_gpu;
   bool enable_imu;
   bool enable_optimization;
+  bool enable_gravity_estimation;
+  double imu_bias_noise_acc;
+  double imu_bias_noise_gyro;
   // Keyframe update strategy params
   int max_num_keyframes;
   std::string keyframe_update_strategy;
@@ -77,6 +80,7 @@ private:
 
   std::mt19937 mt;
   int submap_count;
+  double imu_covered_duration = 0.0;
 
   std::unique_ptr<IMUIntegration> imu_integration;
   std::unique_ptr<CloudDeskewing> deskewing;

@@ -24,6 +24,11 @@ public:
     Eigen::Vector3d right;
   };
 
+  struct GravityObservation {
+    Eigen::Vector3d direction;  ///< Unit down vector expressed in the submap origin frame.
+    Eigen::Matrix2d covariance;  ///< Covariance in the gtsam::Unit3 tangent basis of direction, in radians squared.
+  };
+
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
   SubMap() : id(-1), session_id(0) {}
@@ -103,6 +108,7 @@ public:
   std::unordered_map<std::string, std::shared_ptr<void>> custom_data;  ///< User-defined custom data
 
   std::optional<EndpointVelocities> local_endpoint_velocities;
+  std::optional<GravityObservation> gravity;
 };
 
 }  // namespace  glim

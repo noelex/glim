@@ -1,11 +1,15 @@
 #include <glim/mapping/sub_mapping.hpp>
 
+#include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <spdlog/spdlog.h>
+#include <gtsam/geometry/Unit3.h>
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/slam/BetweenFactor.h>
 #include <gtsam/nonlinear/LinearContainerFactor.h>
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
+#include <gtsam/nonlinear/Marginals.h>
 
 #include <gtsam_points/config.hpp>
 #include <gtsam_points/types/point_cloud_cpu.hpp>
@@ -15,6 +19,7 @@
 #include <gtsam_points/factors/integrated_gicp_factor.hpp>
 #include <gtsam_points/factors/integrated_vgicp_factor.hpp>
 #include <gtsam_points/factors/integrated_vgicp_factor_gpu.hpp>
+#include <gtsam_points/factors/rotate_vector3_factor.hpp>
 #include <gtsam_points/optimizers/levenberg_marquardt_ext.hpp>
 #include <gtsam_points/cuda/cuda_stream.hpp>
 #include <gtsam_points/cuda/stream_temp_buffer_roundrobin.hpp>
@@ -25,6 +30,7 @@
 #include <glim/common/cloud_deskewing.hpp>
 #include <glim/common/cloud_covariance_estimation.hpp>
 #include <glim/mapping/callbacks.hpp>
+#include <glim/mapping/pose3_gauge_factor.hpp>
 
 #ifdef GTSAM_USE_TBB
 #include <tbb/task_arena.h>
@@ -38,11 +44,47 @@ using gtsam::symbol_shorthand::X;
 
 using Callbacks = SubMappingCallbacks;
 
+namespace {
+constexpr double degrees_to_radians = 0.017453292519943295;
+constexpr double gravity_sigma_floor = 2.0 * degrees_to_radians;
+constexpr double minimum_imu_coverage = 0.8;
+
+SubMap::GravityObservation gravity_observation(const gtsam_points::LevenbergMarquardtOptimizerExt& optimizer, gtsam::Key center) {
+  const auto& values = optimizer.values();
+  gtsam::Matrix23 H_direction;
+  const auto direction = values.at<gtsam::Pose3>(center).rotation().unrotate(gtsam::Unit3(0, 0, -1), H_direction);
+  gtsam::Marginals marginals(*optimizer.linearize(), values);
+  const gtsam::Matrix3 rotation_covariance = marginals.marginalCovariance(center).topLeftCorner<3, 3>();
+  Eigen::Matrix2d covariance = H_direction * rotation_covariance * H_direction.transpose();
+  covariance = (0.5 * (covariance + covariance.transpose())).eval();
+  if (!covariance.allFinite() || covariance(0, 0) <= 0.0 || covariance.determinant() <= 0.0) {
+    throw std::runtime_error("invalid gravity covariance");
+  }
+  covariance.diagonal().array() += gravity_sigma_floor * gravity_sigma_floor;
+  return {direction.unitVector(), covariance};
+}
+}  // namespace
+
 SubMappingParams::SubMappingParams() {
   Config config(GlobalConfig::get_config_path("config_sub_mapping"));
 
   enable_imu = config.param<bool>("sub_mapping", "enable_imu", true);
   enable_optimization = config.param<bool>("sub_mapping", "enable_optimization", true);
+  enable_gravity_estimation = config.has_param("sub_mapping", "enable_gravity_estimation") && config.param<bool>("sub_mapping", "enable_gravity_estimation", false);
+  imu_bias_noise_acc = 1e-4;
+  imu_bias_noise_gyro = 1e-5;
+  if (enable_gravity_estimation) {
+    Config sensors(GlobalConfig::get_config_path("config_sensors"));
+    if (sensors.has_param("sensors", "imu_bias_noise")) {
+      imu_bias_noise_acc = imu_bias_noise_gyro = sensors.param<double>("sensors", "imu_bias_noise", 1e-4);
+    }
+    if (sensors.has_param("sensors", "imu_bias_noise_acc")) {
+      imu_bias_noise_acc = sensors.param<double>("sensors", "imu_bias_noise_acc", imu_bias_noise_acc);
+    }
+    if (sensors.has_param("sensors", "imu_bias_noise_gyro")) {
+      imu_bias_noise_gyro = sensors.param<double>("sensors", "imu_bias_noise_gyro", imu_bias_noise_gyro);
+    }
+  }
 
   max_num_keyframes = config.param<int>("sub_mapping", "max_num_keyframes", 15);
 
@@ -74,6 +116,10 @@ SubMappingParams::SubMappingParams() {
 SubMappingParams::~SubMappingParams() {}
 
 SubMapping::SubMapping(const SubMappingParams& params) : params(params) {
+  if (params.enable_gravity_estimation && (!params.enable_imu || !params.enable_optimization)) {
+    logger->warn("submap gravity estimation requires IMU factors and optimization");
+    this->params.enable_gravity_estimation = false;
+  }
   submap_count = 0;
   imu_integration.reset(new IMUIntegration);
   deskewing.reset(new CloudDeskewing);
@@ -175,6 +221,7 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
   const int last = current - 1;
   odom_frames.push_back(odom_frame);
   values->insert(X(current), gtsam::Pose3(odom_frame->T_world_sensor().matrix()));
+  const bool estimate_gravity = params.enable_gravity_estimation && odom_frames.front()->frame_id == FrameID::IMU;
 
   if (params.enable_imu && odom_frame->frame_id != FrameID::IMU) {
     logger->warn("odom frames are not estimated in the IMU frame while sub_mapping requires IMU estimation");
@@ -183,7 +230,12 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
   // Fix the first frame
   if (current == 0) {
     logger->debug("first frame in submap");
-    graph->emplace_shared<gtsam::PriorFactor<gtsam::Pose3>>(X(0), values->at<gtsam::Pose3>(X(0)), gtsam::noiseModel::Isotropic::Precision(6, 1e8));
+    const auto& initial_pose = values->at<gtsam::Pose3>(X(0));
+    if (estimate_gravity) {
+      graph->emplace_shared<Pose3GaugeFactor>(X(0), initial_pose, gtsam::noiseModel::Isotropic::Precision(4, 1e8));
+    } else {
+      graph->emplace_shared<gtsam::PriorFactor<gtsam::Pose3>>(X(0), initial_pose, gtsam::noiseModel::Isotropic::Precision(6, 1e8));
+    }
   }
   // Create a relative pose factor between consecutive frames
   else if (params.create_between_factors) {
@@ -223,18 +275,42 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
     values->insert(V(current), odom_frame->v_world_imu);
     values->insert(B(current), imu_bias);
 
-    graph->emplace_shared<gtsam::PriorFactor<gtsam::Vector3>>(V(current), odom_frame->v_world_imu, gtsam::noiseModel::Isotropic::Precision(3, 1e3));
-    graph->emplace_shared<gtsam::PriorFactor<gtsam::imuBias::ConstantBias>>(B(current), imu_bias, gtsam::noiseModel::Isotropic::Precision(6, 1e6));
+    const auto velocity_noise = gtsam::noiseModel::Isotropic::Precision(3, 1e3);
+    if (estimate_gravity) {
+      const gtsam::Vector3 local_velocity = values->at<gtsam::Pose3>(X(current)).rotation().unrotate(odom_frame->v_world_imu);
+      graph->emplace_shared<gtsam_points::RotateVector3Factor>(X(current), V(current), local_velocity, velocity_noise);
+      if (current == 0) {
+        gtsam::Vector6 prior_sigmas;
+        prior_sigmas << gtsam::Vector3::Constant(0.1), gtsam::Vector3::Constant(0.01);
+        graph->emplace_shared<gtsam::PriorFactor<gtsam::imuBias::ConstantBias>>(B(0), imu_bias, gtsam::noiseModel::Diagonal::Sigmas(prior_sigmas));
+      }
+    } else {
+      graph->emplace_shared<gtsam::PriorFactor<gtsam::Vector3>>(V(current), odom_frame->v_world_imu, velocity_noise);
+      graph->emplace_shared<gtsam::PriorFactor<gtsam::imuBias::ConstantBias>>(B(current), imu_bias, gtsam::noiseModel::Isotropic::Precision(6, 1e6));
+    }
 
     if (current != 0) {
       int num_integrated = 0;
-      const int imu_read_cursor = imu_integration->integrate_imu(odom_frames[last]->stamp, odom_frames[current]->stamp, imu_bias, &num_integrated);
+      const auto& integration_bias = estimate_gravity ? values->at<gtsam::imuBias::ConstantBias>(B(last)) : imu_bias;
+      const int imu_read_cursor = imu_integration->integrate_imu(odom_frames[last]->stamp, odom_frame->stamp, integration_bias, &num_integrated);
       imu_integration->erase_imu_data(imu_read_cursor);
 
-      graph
-        ->emplace_shared<gtsam::BetweenFactor<gtsam::imuBias::ConstantBias>>(B(last), B(current), gtsam::imuBias::ConstantBias(), gtsam::noiseModel::Isotropic::Precision(6, 1e6));
+      const double dt = odom_frame->stamp - odom_frames[last]->stamp;
+      gtsam::SharedNoiseModel bias_noise;
+      if (estimate_gravity) {
+        const double sqrt_dt = std::sqrt(std::max(dt, 0.01));
+        gtsam::Vector6 bias_sigmas;
+        bias_sigmas << gtsam::Vector3::Constant(params.imu_bias_noise_acc * sqrt_dt), gtsam::Vector3::Constant(params.imu_bias_noise_gyro * sqrt_dt);
+        bias_noise = gtsam::noiseModel::Diagonal::Sigmas(bias_sigmas);
+      } else {
+        bias_noise = gtsam::noiseModel::Isotropic::Precision(6, 1e6);
+      }
+      graph->emplace_shared<gtsam::BetweenFactor<gtsam::imuBias::ConstantBias>>(B(last), B(current), gtsam::imuBias::ConstantBias(), bias_noise);
       if (num_integrated >= 2) {
         graph->emplace_shared<gtsam::ImuFactor>(X(last), V(last), X(current), V(current), B(last), imu_integration->integrated_measurements());
+        if (odom_frames[last]->frame_id == FrameID::IMU && odom_frame->frame_id == FrameID::IMU) {
+          imu_covered_duration += dt;
+        }
       } else {
         logger->warn("insufficient IMU data between LiDAR frames!! (sub_mapping)");
         graph->emplace_shared<gtsam::BetweenFactor<gtsam::Vector3>>(V(last), V(current), gtsam::Vector3::Zero(), gtsam::noiseModel::Isotropic::Precision(3, 1.0));
@@ -336,6 +412,7 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
     keyframe_indices.clear();
     values.reset(new gtsam::Values);
     graph.reset(new gtsam::NonlinearFactorGraph);
+    imu_covered_duration = 0.0;
   }
 }
 
@@ -428,6 +505,7 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
   }
 
   logger->debug("create_submap");
+  const auto solve_start = std::chrono::steady_clock::now();
   // Optimization
   Callbacks::on_optimize_submap(*graph, *values);
   gtsam_points::LevenbergMarquardtExtParams lm_params;
@@ -436,6 +514,7 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
     lm_params.callback = [](const gtsam_points::LevenbergMarquardtOptimizationStatus& status, const gtsam::Values& values) { Callbacks::on_optimization_status(status, values); };
   }
   gtsam_points::LevenbergMarquardtOptimizerExt optimizer(*graph, *values, lm_params);
+  bool optimized_ok = false;
   if (params.enable_optimization) {
     try {
 #ifdef GTSAM_USE_TBB
@@ -444,6 +523,7 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
 #endif
         gtsam::Values optimized = optimizer.optimize();
         *values = optimized;
+        optimized_ok = std::isfinite(optimizer.error());
 
 #ifdef GTSAM_USE_TBB
       });
@@ -459,6 +539,29 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
   submap->id = 0;
 
   const int center = odom_frames.size() / 2;
+  if (params.enable_gravity_estimation) {
+    const double duration = odom_frames.back()->stamp - odom_frames.front()->stamp;
+    if (odom_frames.front()->frame_id != FrameID::IMU || odom_frames[center]->frame_id != FrameID::IMU) {
+      logger->info("gravity submap={} skipped: missing IMU poses", submap_count);
+    } else if (!optimized_ok) {
+      logger->info("gravity submap={} skipped: optimization failed", submap_count);
+    } else if (duration <= 0.0 || imu_covered_duration < minimum_imu_coverage * duration) {
+      logger->info("gravity submap={} skipped: IMU factor coverage={:.3f}/{:.3f} s", submap_count, imu_covered_duration, duration);
+    } else {
+      try {
+        const auto covariance_start = std::chrono::steady_clock::now();
+        submap->gravity = gravity_observation(optimizer, X(center));
+        const Eigen::Vector3d tilt_initial = odom_frames[center]->T_world_imu.linear().transpose() * Eigen::Vector3d(0, 0, -1);
+        const auto& tilt_final = submap->gravity->direction;
+        const double tilt_change = std::atan2(tilt_initial.cross(tilt_final).norm(), tilt_initial.dot(tilt_final)) / degrees_to_radians;
+        const auto ms = [](const auto& start, const auto& end) { return std::chrono::duration<double, std::milli>(end - start).count(); };
+        logger->info("gravity submap={} tilt_change_deg={:.3f} imu_coverage={:.3f} solve_ms={:.1f} covariance_ms={:.1f}",
+          submap_count, tilt_change, imu_covered_duration / duration, ms(solve_start, covariance_start), ms(covariance_start, std::chrono::steady_clock::now()));
+      } catch (const std::exception& e) {
+        logger->info("gravity submap={} skipped: {}", submap_count, e.what());
+      }
+    }
+  }
   submap->T_world_origin = Eigen::Isometry3d(values->at<gtsam::Pose3>(X(center)).matrix());
   submap->T_origin_endpoint_L = submap->T_world_origin.inverse() * Eigen::Isometry3d(values->at<gtsam::Pose3>(X(0)).matrix());
   submap->T_origin_endpoint_R = submap->T_world_origin.inverse() * Eigen::Isometry3d(values->at<gtsam::Pose3>(X(odom_frames.size() - 1)).matrix());

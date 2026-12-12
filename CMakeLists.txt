@@ -96,6 +96,8 @@ add_library(glim SHARED
   # mapping
   src/glim/mapping/callbacks.cpp
   src/glim/mapping/sub_map.cpp
+  src/glim/mapping/map_export.cpp
+  src/glim/mapping/pose3_gauge_factor.cpp
   src/glim/mapping/sub_mapping_base.cpp
   src/glim/mapping/global_mapping_base.cpp
   src/glim/mapping/async_sub_mapping.cpp
@@ -130,6 +132,10 @@ if(BUILD_WITH_OPENCV)
   target_compile_definitions(glim PUBLIC GLIM_USE_OPENCV)
 endif()
 list(APPEND glim_LIBRARIES glim)
+
+# Offline comparison of gravity factors against a fixed saved mapping graph.
+add_executable(glim_gravity_experiment EXCLUDE_FROM_ALL src/glim/mapping/gravity_map_experiment.cpp)
+target_link_libraries(glim_gravity_experiment PRIVATE glim)
 
 # Create shared libraries for estimation modules
 list(APPEND module_srcs

@@ -28,6 +28,7 @@ namespace glim {
 enum class GraphEditState;
 struct CandidateGraph;
 struct SessionMergeOptions;
+struct ExportSubMap;
 
 /**
  * @brief Sub mapping-related callbacks
@@ -122,6 +123,9 @@ struct GlobalMappingCallbacks {
    *        Accessing them from another thread is not thread-safe
    */
   static CallbackSlot<void(const std::vector<SubMap::Ptr>& submaps)> on_update_submaps;
+
+  /// Optional writer for the saved map's cloud and trajectories. A registered writer owns both outputs.
+  static CallbackSlot<void(const std::string& path, const std::vector<ExportSubMap>& submaps, bool& saved)> save_map_artifacts;
 
   /**
    * @brief Global optimization callback (just before optimization)

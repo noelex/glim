@@ -10,9 +10,11 @@
 #include <gtsam/slam/PoseTranslationPrior.h>
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/navigation/AttitudeFactor.h>
 #include <gtsam/navigation/ImuFactor.h>
 #include <gtsam_points/factors/linear_damping_factor.hpp>
 #include <gtsam_points/factors/rotate_vector3_factor.hpp>
+#include <glim/mapping/pose3_gauge_factor.hpp>
 
 BOOST_CLASS_EXPORT_GUID(gtsam::noiseModel::Unit, "gtsam_noiseModel::Unit");
 BOOST_CLASS_EXPORT_GUID(gtsam::noiseModel::Constrained, "gtsam_noiseModel::Constrained");
@@ -55,6 +57,8 @@ BOOST_CLASS_EXPORT_GUID(gtsam::BetweenFactor<gtsam::imuBias::ConstantBias>, "gts
 BOOST_CLASS_EXPORT_GUID(gtsam::PoseTranslationPrior<gtsam::Pose3>, "gtsam::PoseTranslationPrior<gtsam::Pose3>");
 
 BOOST_CLASS_EXPORT_GUID(gtsam::ImuFactor, "gtsam::ImuFactor");
+BOOST_CLASS_EXPORT_GUID(gtsam::Pose3AttitudeFactor, "gtsam::Pose3AttitudeFactor");
+BOOST_CLASS_EXPORT_GUID(glim::Pose3GaugeFactor, "glim::Pose3GaugeFactor");
 
 BOOST_CLASS_EXPORT_GUID(gtsam_points::LinearDampingFactor, "gtsam_points::LinearDampingFactor");
 BOOST_CLASS_EXPORT_GUID(gtsam_points::RotateVector3Factor, "gtsam_points::RotateVector3Factor");

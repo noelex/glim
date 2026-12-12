@@ -1,7 +1,10 @@
 #include <glim/mapping/graph_metadata.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
+#include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -33,7 +36,67 @@ void validate_nonnegative(const int value, const std::string& name) {
   }
 }
 
+void validate_registration(const GraphMetadata& metadata) {
+  const auto& sessions = metadata.registration_sessions;
+  int next = 0;
+  for (const auto& session : sessions) {
+    if (session.range.first != next || session.range.last < next || session.range.last >= metadata.num_submaps) {
+      throw std::runtime_error("registration_session ranges must partition the archived submaps in order");
+    }
+    session.params.validate();
+    next = session.range.last + 1;
+  }
+  if (!sessions.empty() && next != metadata.num_submaps) {
+    throw std::runtime_error("registration_session ranges do not cover all submaps");
+  }
+  std::set<std::pair<int, int>> vgicp_edges;
+  for (const auto& edge : metadata.matching_cost_factors) {
+    const bool vgicp = edge.type == "vgicp" || edge.type == "vgicp_gpu";
+    if (vgicp && !sessions.empty() && !vgicp_edges.emplace(edge.first, edge.second).second) {
+      throw std::runtime_error("ambiguous duplicate VGICP edge");
+    }
+    if (edge.levels.empty()) {
+      continue;
+    }
+    if (!vgicp) {
+      throw std::runtime_error("only VGICP edges may specify matching_levels");
+    }
+    const int levels = registration_session_for(sessions, edge.first).params.submap_voxelmap_levels;
+    int previous = -1;
+    for (const int level : edge.levels) {
+      if (level <= previous || level >= levels) {
+        throw std::runtime_error("matching_levels must be strictly increasing and within the target pyramid");
+      }
+      previous = level;
+    }
+  }
+}
+
 }  // namespace
+
+void RegistrationParams::validate() const {
+  if (!(submap_voxel_resolution > 0 && std::isfinite(submap_voxel_resolution)) ||
+      !(submap_voxel_resolution_max > 0 && std::isfinite(submap_voxel_resolution_max)) ||
+      !std::isfinite(submap_voxel_resolution_dmin) || !std::isfinite(submap_voxel_resolution_dmax) ||
+      submap_voxel_resolution_dmax <= submap_voxel_resolution_dmin || submap_voxelmap_levels < 1 ||
+      !(submap_voxelmap_scaling_factor > 0 && std::isfinite(submap_voxelmap_scaling_factor)) ||
+      !(randomsampling_rate > 0 && randomsampling_rate <= 1)) {
+    throw std::runtime_error("invalid submap registration parameters");
+  }
+  const double scale = std::pow(submap_voxelmap_scaling_factor, submap_voxelmap_levels - 1);
+  if (!std::isfinite(std::max(submap_voxel_resolution, submap_voxel_resolution_max) * scale) ||
+      std::min(submap_voxel_resolution, submap_voxel_resolution_max) * scale <= 0) {
+    throw std::runtime_error("invalid voxel resolution at the last pyramid level");
+  }
+}
+
+const RegistrationSession& registration_session_for(const std::vector<RegistrationSession>& sessions, int submap_id) {
+  const auto it = std::lower_bound(sessions.begin(), sessions.end(), submap_id, [](const auto& session, int id) { return session.range.last < id; });
+  if (it == sessions.end() || it->range.first > submap_id) {
+    throw std::runtime_error("missing registration session for submap " + std::to_string(submap_id));
+  }
+  return *it;
+}
 
 std::vector<SubmapRange> normalize_submap_ranges(const std::vector<SubmapRange>& ranges) {
   std::vector<SubmapRange> normalized = ranges;
@@ -144,12 +207,17 @@ GraphMetadata parse_graph_metadata(std::istream& stream) {
     bool num_matching_cost_factors = false;
     bool num_pruned_submaps = false;
     bool num_pruned_ranges = false;
+    bool num_registration_sessions = false;
+    bool num_matching_levels = false;
   } seen;
 
   GraphMetadata metadata;
   int declared_matching_cost_factors = -1;
   int declared_pruned_submaps = -1;
   int declared_pruned_ranges = -1;
+  int declared_sessions = 0;
+  int declared_level_records = 0;
+  std::map<std::pair<int, int>, std::vector<int>> active_levels;
 
   std::string line;
   int line_number = 0;
@@ -189,6 +257,39 @@ GraphMetadata parse_graph_metadata(std::istream& stream) {
       MatchingCostRecord factor;
       parse_record(line_stream, line_number, factor.type, factor.first, factor.second);
       metadata.matching_cost_factors.push_back(factor);
+    } else if (record == "num_registration_sessions:") {
+      set_once(seen.num_registration_sessions, record, line_number);
+      parse_record(line_stream, line_number, declared_sessions);
+    } else if (record == "registration_session") {
+      RegistrationSession session;
+      auto& p = session.params;
+      parse_record(line_stream, line_number, session.range.first, session.range.last,
+        p.submap_voxel_resolution, p.submap_voxel_resolution_max, p.submap_voxel_resolution_dmin, p.submap_voxel_resolution_dmax,
+        p.submap_voxelmap_levels, p.submap_voxelmap_scaling_factor, p.randomsampling_rate);
+      metadata.registration_sessions.push_back(session);
+    } else if (record == "num_matching_levels:") {
+      set_once(seen.num_matching_levels, record, line_number);
+      parse_record(line_stream, line_number, declared_level_records);
+    } else if (record == "matching_levels") {
+      int first, second, count;
+      if (!(line_stream >> first >> second >> count) || count <= 0) {
+        throw std::runtime_error("invalid matching_levels at line " + std::to_string(line_number));
+      }
+      auto& levels = active_levels[{first, second}];
+      if (!levels.empty()) {
+        throw std::runtime_error("duplicate matching_levels record");
+      }
+      for (int i = 0; i < count; ++i) {
+        int level;
+        if (!(line_stream >> level)) {
+          throw std::runtime_error("truncated matching_levels record");
+        }
+        levels.push_back(level);
+      }
+      std::string extra;
+      if (line_stream >> extra) {
+        throw std::runtime_error("unexpected value in matching_levels record");
+      }
     } else {
       continue;
     }
@@ -234,15 +335,28 @@ GraphMetadata parse_graph_metadata(std::istream& stream) {
     }
   }
 
+  if (declared_sessions != static_cast<int>(metadata.registration_sessions.size()) || declared_level_records != static_cast<int>(active_levels.size())) {
+    throw std::runtime_error("registration metadata record count mismatch");
+  }
   const auto pruned_mask = submap_ranges_to_mask(metadata.pruned_ranges, metadata.num_submaps);
-  for (const auto& factor : metadata.matching_cost_factors) {
+  for (auto& factor : metadata.matching_cost_factors) {
     if (factor.first < 0 || factor.first >= metadata.num_submaps || factor.second < 0 || factor.second >= metadata.num_submaps) {
       throw std::runtime_error("matching_cost references a missing submap");
     }
     if (is_submap_pruned(pruned_mask, factor.first) || is_submap_pruned(pruned_mask, factor.second)) {
       throw std::runtime_error("matching_cost references a pruned submap");
     }
+    if (factor.type == "vgicp" || factor.type == "vgicp_gpu") {
+      auto node = active_levels.extract({factor.first, factor.second});
+      if (!node.empty()) {
+        factor.levels = std::move(node.mapped());
+      }
+    }
   }
+  if (!active_levels.empty()) {
+    throw std::runtime_error("matching_levels references a missing VGICP edge");
+  }
+  validate_registration(metadata);
 
   return metadata;
 }
@@ -262,6 +376,7 @@ void write_graph_metadata(std::ostream& stream, const GraphMetadata& metadata) {
     }
   }
 
+  validate_registration(metadata);
   stream << "num_submaps: " << metadata.num_submaps << '\n';
   stream << "num_all_frames: " << metadata.num_all_frames << '\n';
   stream << "num_matching_cost_factors: " << metadata.matching_cost_factors.size() << '\n';
@@ -273,6 +388,31 @@ void write_graph_metadata(std::ostream& stream, const GraphMetadata& metadata) {
   stream << "num_pruned_ranges: " << pruned_ranges.size() << '\n';
   for (const auto& range : pruned_ranges) {
     stream << "pruned_range " << range.first << ' ' << range.last << '\n';
+  }
+
+  // Keep the original matching_cost lines readable by older graph readers.
+  if (!metadata.registration_sessions.empty()) {
+    const auto precision = stream.precision(std::numeric_limits<double>::max_digits10);
+    stream << "num_registration_sessions: " << metadata.registration_sessions.size() << '\n';
+    for (const auto& session : metadata.registration_sessions) {
+      const auto& p = session.params;
+      stream << "registration_session " << session.range.first << ' ' << session.range.last << ' '
+             << p.submap_voxel_resolution << ' ' << p.submap_voxel_resolution_max << ' ' << p.submap_voxel_resolution_dmin << ' '
+             << p.submap_voxel_resolution_dmax << ' ' << p.submap_voxelmap_levels << ' ' << p.submap_voxelmap_scaling_factor << ' '
+             << p.randomsampling_rate << '\n';
+    }
+    stream.precision(precision);
+    const auto& edges = metadata.matching_cost_factors;
+    stream << "num_matching_levels: " << std::count_if(edges.begin(), edges.end(), [](const auto& edge) { return !edge.levels.empty(); }) << '\n';
+    for (const auto& edge : edges) {
+      if (!edge.levels.empty()) {
+        stream << "matching_levels " << edge.first << ' ' << edge.second << ' ' << edge.levels.size();
+        for (const int level : edge.levels) {
+          stream << ' ' << level;
+        }
+        stream << '\n';
+      }
+    }
   }
 
   if (!stream) {

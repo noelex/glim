@@ -3,6 +3,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <sstream>
 #include <Eigen/Eigen>
 #include <spdlog/spdlog.h>
 #include <boost/format.hpp>
@@ -17,7 +18,6 @@ SubMap::EndpointVelocities SubMap::endpoint_velocities_in_origin() const {
   if (local_endpoint_velocities) {
     return *local_endpoint_velocities;
   }
-
   // The center frame and the endpoint velocities share the submapping world frame.
   const Eigen::Matrix3d R_origin_world = origin_frame()->T_world_sensor().linear().transpose();
   return {R_origin_world * frames.front()->v_world_imu, R_origin_world * frames.back()->v_world_imu};
@@ -63,6 +63,11 @@ void SubMap::save(const std::string& path) const {
     ofs << "endpoint_velocities_in_origin: " << std::setprecision(std::numeric_limits<double>::max_digits10) << left.transpose() << " " << right.transpose()
         << std::endl;
   }
+  if (gravity) {
+    const auto& covariance = gravity->covariance;
+    ofs << "gravity: " << std::setprecision(std::numeric_limits<double>::max_digits10) << gravity->direction.transpose() << " "
+        << covariance.row(0) << " " << covariance.row(1) << std::endl;
+  }
 
   std::ofstream ofs_imu_rate(path + "/imu_rate.txt");
   for (const auto& frame : frames) {
@@ -81,7 +86,7 @@ void SubMap::save(const std::string& path) const {
 
 namespace {
 template <int ROWS, int COLS>
-Eigen::Matrix<double, ROWS, COLS> read_matrix(std::ifstream& ifs) {
+Eigen::Matrix<double, ROWS, COLS> read_matrix(std::istream& ifs) {
   Eigen::Matrix<double, ROWS, COLS> m;
   for (int i = 0; i < ROWS; i++) {
     for (int j = 0; j < COLS; j++) {
@@ -157,13 +162,29 @@ SubMap::Ptr SubMap::load(const std::string& path) {
     submap->odom_frames.push_back(odom_frame);
   }
 
-  if (ifs >> token && token == "endpoint_velocities_in_origin:") {
-    const auto left = read_matrix<3, 1>(ifs);
-    const auto right = read_matrix<3, 1>(ifs);
-    if (ifs && left.allFinite() && right.allFinite()) {
-      submap->local_endpoint_velocities = EndpointVelocities{left, right};
-    } else {
-      spdlog::warn("invalid local endpoint velocities in {}/data.txt", path);
+  std::string line;
+  while (std::getline(ifs, line)) {
+    std::istringstream field(line);
+    if (!(field >> token)) {
+      continue;
+    }
+    if (token == "endpoint_velocities_in_origin:") {
+      const auto left = read_matrix<3, 1>(field);
+      const auto right = read_matrix<3, 1>(field);
+      if (field && left.allFinite() && right.allFinite()) {
+        submap->local_endpoint_velocities = EndpointVelocities{left, right};
+      } else {
+        spdlog::warn("invalid local endpoint velocities in {}/data.txt", path);
+      }
+    } else if (token == "gravity:") {
+      const auto direction = read_matrix<3, 1>(field);
+      const auto covariance = read_matrix<2, 2>(field);
+      if (field && direction.allFinite() && std::abs(direction.squaredNorm() - 1.0) < 1e-6 && covariance.allFinite() &&
+          covariance.isApprox(covariance.transpose()) && covariance(0, 0) > 0.0 && covariance.determinant() > 0.0) {
+        submap->gravity = GravityObservation{direction, covariance};
+      } else {
+        spdlog::warn("invalid gravity observation in {}/data.txt", path);
+      }
     }
   }
 

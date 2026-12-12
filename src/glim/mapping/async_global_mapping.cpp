@@ -90,6 +90,12 @@ gtsam_points::PointCloud::Ptr AsyncGlobalMapping::export_points() {
   return points;
 }
 
+std::optional<std::vector<ExportSubMap>> AsyncGlobalMapping::export_submaps() {
+  std::lock_guard<std::mutex> lock(global_mapping_mutex);
+  const auto mapping = std::dynamic_pointer_cast<GlobalMapping>(global_mapping);
+  return mapping ? mapping->export_submaps() : std::nullopt;
+}
+
 void AsyncGlobalMapping::run() {
   auto last_optimization_time = std::chrono::high_resolution_clock::now();
 

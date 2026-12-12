@@ -21,6 +21,7 @@
 #include <glim/util/config.hpp>
 #include <glim/util/serialization.hpp>
 #include <glim/mapping/callbacks.hpp>
+#include <glim/mapping/map_export.hpp>
 
 #ifdef GTSAM_USE_TBB
 #include <tbb/task_arena.h>
@@ -196,6 +197,29 @@ void GlobalMappingPoseGraph::optimize() {
 void GlobalMappingPoseGraph::save(const std::string& path) {
   optimize();
 
+  const bool external_artifact_writer = static_cast<bool>(Callbacks::save_map_artifacts);
+  Eigen::Isometry3d T_map_graph = Eigen::Isometry3d::Identity();
+  if (external_artifact_writer) {
+    std::vector<ExportSubMap> snapshot;
+    snapshot.reserve(submaps.size());
+    for (const auto& submap : submaps) {
+      snapshot.push_back({submap, submap->T_world_origin});
+    }
+    bool saved = false;
+    Callbacks::save_map_artifacts(path, snapshot, saved);
+    if (!saved) {
+      logger->error("cannot save map artifacts to {}", path);
+      return;
+    }
+  } else {
+    try {
+      T_map_graph = read_map_artifact_transform(path);
+    } catch (const std::exception& e) {
+      logger->error("cannot read map artifact frame in {}: {}", path, e.what());
+      return;
+    }
+  }
+
   boost::filesystem::create_directories(path);
 
   gtsam::NonlinearFactorGraph serializable_factors = isam2->getFactorsUnsafe();
@@ -211,33 +235,21 @@ void GlobalMappingPoseGraph::save(const std::string& path) {
   ofs << "num_matching_cost_factors: " << 0 << std::endl;
 
   std::ofstream odom_lidar_ofs(path + "/odom_lidar.txt");
-  std::ofstream traj_lidar_ofs(path + "/traj_lidar.txt");
-
   std::ofstream odom_imu_ofs(path + "/odom_imu.txt");
-  std::ofstream traj_imu_ofs(path + "/traj_imu.txt");
-
-  const auto write_tum_frame = [](std::ofstream& ofs, const double stamp, const Eigen::Isometry3d& pose) {
-    const Eigen::Quaterniond quat(pose.linear());
-    const Eigen::Vector3d trans(pose.translation());
-    ofs << boost::format("%.9f %.6f %.6f %.6f %.6f %.6f %.6f %.6f") % stamp % trans.x() % trans.y() % trans.z() % quat.x() % quat.y() % quat.z() % quat.w() << std::endl;
-  };
+  std::ofstream traj_lidar_ofs, traj_imu_ofs;
+  if (!external_artifact_writer) {
+    traj_lidar_ofs.open(path + "/traj_lidar.txt");
+    traj_imu_ofs.open(path + "/traj_imu.txt");
+  }
 
   for (int i = 0; i < submaps.size(); i++) {
     for (const auto& frame : submaps[i]->odom_frames) {
-      write_tum_frame(odom_lidar_ofs, frame->stamp, frame->T_world_lidar);
-      write_tum_frame(odom_imu_ofs, frame->stamp, frame->T_world_imu);
+      write_tum_pose(odom_lidar_ofs, frame->stamp, frame->T_world_lidar);
+      write_tum_pose(odom_imu_ofs, frame->stamp, frame->T_world_imu);
     }
 
-    const Eigen::Isometry3d T_world_endpoint_L = submaps[i]->T_world_origin * submaps[i]->T_origin_endpoint_L;
-    const Eigen::Isometry3d T_odom_lidar0 = submaps[i]->frames.front()->T_world_lidar;
-    const Eigen::Isometry3d T_odom_imu0 = submaps[i]->frames.front()->T_world_imu;
-
-    for (const auto& frame : submaps[i]->frames) {
-      const Eigen::Isometry3d T_world_imu = T_world_endpoint_L * T_odom_imu0.inverse() * frame->T_world_imu;
-      const Eigen::Isometry3d T_world_lidar = T_world_imu * frame->T_lidar_imu.inverse();
-
-      write_tum_frame(traj_imu_ofs, frame->stamp, T_world_imu);
-      write_tum_frame(traj_lidar_ofs, frame->stamp, T_world_lidar);
+    if (!external_artifact_writer) {
+      write_submap_trajectories(traj_imu_ofs, traj_lidar_ofs, *submaps[i], T_map_graph * submaps[i]->T_world_origin);
     }
 
     submaps[i]->save((boost::format("%s/%06d") % path % i).str());
