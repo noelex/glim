@@ -1,6 +1,7 @@
 {
   /*** Keyframe-based VGICP odometry estimation ***
   // smoother_lag                : Fixed-lag smoothing window size [sec]
+  // enable_submap_gravity_feedback : Update the IMU gravity direction from consistent submap observations (requires enable_gravity_estimation).
   // use_isam2_dogleg            : Use the dogleg optimizer as the backend of ISAM2 that is slow but more robust
   // isam2_relinearize_skip      :
   // isam2_relinearize_thresh    :
@@ -13,6 +14,7 @@
     "init_pose_damping_scale": 1e10,
     // Optimizer params
     "smoother_lag": 5.0,
+    "enable_submap_gravity_feedback": true,
     "use_isam2_dogleg": false,
     "isam2_relinearize_skip": 1,
     "isam2_relinearize_thresh": 0.1,

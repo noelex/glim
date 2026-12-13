@@ -91,6 +91,7 @@ add_library(glim SHARED
   src/glim/odometry/odometry_estimation_base.cpp
   src/glim/odometry/async_odometry_estimation.cpp
   src/glim/odometry/odometry_estimation_imu.cpp
+  src/glim/odometry/submap_gravity_feedback.cpp
   src/glim/odometry/odometry_estimation_ct.cpp
   src/glim/odometry/odometry_estimation_cpu.cpp
   # mapping

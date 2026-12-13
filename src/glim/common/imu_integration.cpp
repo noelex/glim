@@ -1,8 +1,19 @@
 #include <glim/common/imu_integration.hpp>
 
+#include <gtsam/base/make_shared.h>
 #include <glim/util/config.hpp>
 
 namespace glim {
+
+namespace {
+auto measurements_with_gravity(const gtsam::PreintegrationParams& base, const Eigen::Vector3d& gravity) {
+  // GTSAM takes a Boost parameter pointer in 4.2 and a std pointer in 4.3.
+  // GLIM owns the measurements with std::shared_ptr in both versions.
+  auto params = gtsam::make_shared<gtsam::PreintegrationParams>(base);
+  params->n_gravity = gravity;
+  return std::make_shared<gtsam::PreintegratedImuMeasurements>(params);
+}
+}  // namespace
 
 IMUIntegrationParams::IMUIntegrationParams(const bool upright) {
   glim::Config config_sensors(glim::GlobalConfig::get_config_path("config_sensors"));
@@ -28,6 +39,13 @@ IMUIntegration::IMUIntegration(const IMUIntegrationParams& params) {
 }
 
 IMUIntegration::~IMUIntegration() {}
+
+void IMUIntegration::set_gravity_direction(const Eigen::Vector3d& down) {
+  // Preintegrations already in the smoother share their parameter object with us.
+  // Give the next interval its own copy so past factors keep their original gravity.
+  const auto& params = imu_measurements->p();
+  imu_measurements = measurements_with_gravity(params, params.n_gravity.norm() * down.normalized());
+}
 
 void IMUIntegration::insert_imu(double stamp, const Eigen::Vector3d& linear_acc, const Eigen::Vector3d& angular_vel) {
   Eigen::Matrix<double, 7, 1> imu;
@@ -86,8 +104,20 @@ int IMUIntegration::integrate_imu(
   const gtsam::imuBias::ConstantBias& bias,
   std::vector<double>& pred_times,
   std::vector<Eigen::Isometry3d>& pred_poses) {
-  //
-  imu_measurements->resetIntegrationAndSetBias(bias);
+  return integrate_imu(start_time, end_time, state, bias, pred_times, pred_poses, nullptr);
+}
+
+int IMUIntegration::integrate_imu(
+  double start_time,
+  double end_time,
+  const gtsam::NavState& state,
+  const gtsam::imuBias::ConstantBias& bias,
+  std::vector<double>& pred_times,
+  std::vector<Eigen::Isometry3d>& pred_poses,
+  const Eigen::Vector3d* gravity) {
+  // The same IMU queue also feeds factors in the gravity-aligned submap frame.
+  auto measurements = gravity ? measurements_with_gravity(imu_measurements->p(), *gravity) : imu_measurements;
+  measurements->resetIntegrationAndSetBias(bias);
 
   pred_times.emplace_back(start_time);
   pred_poses.emplace_back(Eigen::Isometry3d(state.pose().matrix()));
@@ -116,9 +146,9 @@ int IMUIntegration::integrate_imu(
 
     const auto& a = imu_frame.block<3, 1>(1, 0);
     const auto& w = imu_frame.block<3, 1>(4, 0);
-    imu_measurements->integrateMeasurement(a, w, dt);
+    measurements->integrateMeasurement(a, w, dt);
 
-    auto predicted = imu_measurements->predict(state, bias);
+    auto predicted = measurements->predict(state, bias);
     pred_times.emplace_back(imu_stamp);
     pred_poses.emplace_back(Eigen::Isometry3d(predicted.pose().matrix()));
     last_stamp = imu_stamp;
@@ -129,9 +159,9 @@ int IMUIntegration::integrate_imu(
     Eigen::Matrix<double, 7, 1> last_imu_frame = imu_itr == imu_queue.end() ? *(imu_itr - 1) : *imu_itr;
     const auto& a = last_imu_frame.block<3, 1>(1, 0);
     const auto& w = last_imu_frame.block<3, 1>(4, 0);
-    imu_measurements->integrateMeasurement(a, w, dt);
+    measurements->integrateMeasurement(a, w, dt);
 
-    auto predicted = imu_measurements->predict(state, bias);
+    auto predicted = measurements->predict(state, bias);
     pred_times.emplace_back(end_time);
     pred_poses.emplace_back(Eigen::Isometry3d(predicted.pose().matrix()));
   }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deque>
+#include <memory>
 #include <vector>
 #include <Eigen/Core>
 #include <gtsam/navigation/ImuFactor.h>
@@ -27,6 +28,9 @@ class IMUIntegration {
 public:
   IMUIntegration(const IMUIntegrationParams& params = IMUIntegrationParams());
   ~IMUIntegration();
+
+  /// Start a new integration interval with a different down direction in the navigation frame.
+  void set_gravity_direction(const Eigen::Vector3d& down);
 
   /**
    * @brief Insert an IMU data
@@ -63,6 +67,17 @@ public:
     const gtsam::imuBias::ConstantBias& bias,
     std::vector<double>& pred_times,
     std::vector<Eigen::Isometry3d>& pred_poses);
+
+  /// Use a scan's navigation-frame gravity (m/s²) for this trajectory only.
+  /// A null pointer keeps the integrator's normal gravity.
+  int integrate_imu(
+    double start_time,
+    double end_time,
+    const gtsam::NavState& state,
+    const gtsam::imuBias::ConstantBias& bias,
+    std::vector<double>& pred_times,
+    std::vector<Eigen::Isometry3d>& pred_poses,
+    const Eigen::Vector3d* gravity);
 
   /**
    * @brief Find IMU data in a time range

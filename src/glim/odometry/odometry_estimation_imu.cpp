@@ -13,6 +13,7 @@
 #include <glim/util/config.hpp>
 #include <glim/util/convert_to_string.hpp>
 #include <glim/common/imu_integration.hpp>
+#include <glim/odometry/submap_gravity_feedback.hpp>
 #include <glim/common/imu_validation.hpp>
 #include <glim/common/cloud_deskewing.hpp>
 #include <glim/common/cloud_covariance_estimation.hpp>
@@ -71,6 +72,7 @@ OdometryEstimationIMUParams::OdometryEstimationIMUParams() {
   this->init_pose_damping_scale = config.param<double>("odometry_estimation", "init_pose_damping_scale", 1e10);
 
   smoother_lag = config.param<double>("odometry_estimation", "smoother_lag", 5.0);
+  enable_submap_gravity_feedback = config.param<bool>("odometry_estimation", "enable_submap_gravity_feedback").value_or(true);
   use_isam2_dogleg = config.param<bool>("odometry_estimation", "use_isam2_dogleg", false);
   isam2_relinearize_skip = config.param<int>("odometry_estimation", "isam2_relinearize_skip", 1);
   isam2_relinearize_thresh = config.param<double>("odometry_estimation", "isam2_relinearize_thresh", 0.1);
@@ -108,6 +110,9 @@ OdometryEstimationIMU::OdometryEstimationIMU(std::unique_ptr<OdometryEstimationI
   }
 
   imu_integration.reset(new IMUIntegration);
+  if (params->enable_submap_gravity_feedback) {
+    gravity_feedback = std::make_shared<SubmapGravityFeedback>();
+  }
   imu_validation.reset(new IMUValidation(logger, params->validate_imu));
   deskewing.reset(new CloudDeskewing);
   covariance_estimation.reset(new CloudCovarianceEstimation(params->num_threads));
@@ -212,6 +217,9 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
     frame->add_normals(normals);
     new_frame->frame = frame;
     new_frame->frame_id = FrameID::IMU;
+    if (gravity_feedback) {
+      new_frame->custom_data[SubmapGravityFeedback::key] = gravity_feedback;
+    }
     create_frame(new_frame);
 
     Callbacks::on_new_frame(new_frame);
@@ -255,6 +263,11 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
   const gtsam::NavState last_nav_world_imu(last_T_world_imu, last_v_world_imu);
 
   // IMU integration between LiDAR scans (inter-scan)
+  if (gravity_feedback) {
+    if (const auto down = gravity_feedback->advance(raw_frame->stamp, raw_frame->stamp - last_stamp)) {
+      imu_integration->set_gravity_direction(*down);
+    }
+  }
   int num_imu_integrated = 0;
   const int imu_read_cursor = imu_integration->integrate_imu(last_stamp, raw_frame->stamp, last_imu_bias, &num_imu_integrated);
   imu_integration->erase_imu_data(imu_read_cursor);
@@ -348,6 +361,11 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
   frame->add_normals(deskewed_normals);
   new_frame->frame = frame;
   new_frame->frame_id = FrameID::IMU;
+  if (gravity_feedback) {
+    new_frame->custom_data[SubmapGravityFeedback::key] = gravity_feedback;
+    new_frame->custom_data[SubmapGravityFeedback::deskew_gravity_key] =
+      std::make_shared<Eigen::Vector3d>(imu_integration->integrated_measurements().p().n_gravity);
+  }
   create_frame(new_frame);
 
   Callbacks::on_new_frame(new_frame);

@@ -23,6 +23,7 @@ class IncrementalFixedLagSmootherExtWithFallback;
 namespace glim {
 
 class IMUIntegration;
+class SubmapGravityFeedback;
 class IMUValidation;
 class CloudDeskewing;
 class CloudCovarianceEstimation;
@@ -55,6 +56,7 @@ public:
 
   // Optimization params
   double smoother_lag;
+  bool enable_submap_gravity_feedback;
   bool use_isam2_dogleg;
   double isam2_relinearize_skip;
   double isam2_relinearize_thresh;
@@ -109,6 +111,7 @@ protected:
   // Utility classes
   std::unique_ptr<InitialStateEstimation> init_estimation;
   std::unique_ptr<IMUIntegration> imu_integration;
+  std::shared_ptr<SubmapGravityFeedback> gravity_feedback;
   std::unique_ptr<IMUValidation> imu_validation;
   std::unique_ptr<CloudDeskewing> deskewing;
   std::unique_ptr<CloudCovarianceEstimation> covariance_estimation;

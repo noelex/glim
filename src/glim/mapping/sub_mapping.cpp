@@ -1,4 +1,5 @@
 #include <glim/mapping/sub_mapping.hpp>
+#include <glim/odometry/submap_gravity_feedback.hpp>
 
 #include <chrono>
 #include <cmath>
@@ -168,7 +169,9 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
 
     std::vector<double> imu_stamps;
     std::vector<Eigen::Isometry3d> imu_poses;
-    imu_integration->integrate_imu(odom_frame->stamp, next_frame->stamp, nav_world_imu, imu_bias, imu_stamps, imu_poses);
+    // Deskew in the original scan's odometry frame, even if feedback has advanced since then.
+    const auto* gravity = odom_frame->get_custom_data<Eigen::Vector3d>(SubmapGravityFeedback::deskew_gravity_key);
+    imu_integration->integrate_imu(odom_frame->stamp, next_frame->stamp, nav_world_imu, imu_bias, imu_stamps, imu_poses, gravity);
 
     gtsam::Values values;
     for (int i = 0; i < imu_stamps.size(); i++) {
@@ -404,6 +407,9 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
 
   if (new_submap) {
     new_submap->id = submap_count++;
+    if (auto* feedback = odom_frame->get_custom_data<SubmapGravityFeedback>(SubmapGravityFeedback::key)) {
+      feedback->observe(*new_submap);
+    }
     submap_queue.push_back(new_submap);
     Callbacks::on_new_submap(new_submap);
 
