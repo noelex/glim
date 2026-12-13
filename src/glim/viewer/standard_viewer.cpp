@@ -122,6 +122,30 @@ bool StandardViewer::ok() const {
   return !request_to_terminate;
 }
 
+void StandardViewer::set_mapping_state(State state, const std::string& reason, const std::string& error) {
+  invoke([this, state, reason, error] {
+    mapping_state = state;
+    save_error = error;
+    if (state == State::Saving || !reason.empty()) show_mapping_tools = false;
+    if (stop_reason.empty() && !reason.empty()) {
+      stop_reason = reason;
+      show_stop_dialog = true;
+      track = false;
+      show_current_coord = show_current_points = false;
+      show_odometry_scans = show_odometry_keyframes = show_odometry_factors = false;
+      show_submaps = true;
+      update_stop_marker();
+    }
+  });
+}
+
+void StandardViewer::update_stop_marker() {
+  if (stop_reason.empty() || !map_endpoint) return;
+  auto viewer = guik::LightViewer::instance();
+  viewer->update_drawable("stop_position", glk::Primitives::sphere(), guik::FlatOrange(*map_endpoint * Eigen::UniformScaling<float>(0.25f)));
+  viewer->update_drawable("stop_coord", glk::Primitives::coordinate_system(), guik::VertexColor(*map_endpoint * Eigen::UniformScaling<float>(1.5f)));
+}
+
 void StandardViewer::invoke(const std::function<void()>& task) {
   if (kill_switch) {
     return;

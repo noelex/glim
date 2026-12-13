@@ -46,6 +46,7 @@ std::vector<SubMap::Ptr> AsyncSubMapping::get_results() {
 
 void AsyncSubMapping::run() {
   while (!kill_switch) {
+    const bool draining = end_of_sequence.load();
     auto submaps = sub_mapping->get_submaps();
     output_submap_queue.insert(submaps);
 
@@ -60,7 +61,7 @@ void AsyncSubMapping::run() {
       images.empty() &&
 #endif
       imu_frames.empty() && odom_frames.empty()) {
-      if (end_of_sequence) {
+      if (draining) {
         break;
       }
 

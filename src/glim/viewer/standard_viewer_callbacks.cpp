@@ -559,6 +559,10 @@ void StandardViewer::set_callbacks() {
 
       std::vector<Eigen::Vector3f> submap_positions(submap_ids.size());
       last_submap_z = submap_poses.back().translation().z();
+      // The last raw scan may have been discarded. Use the endpoint of the
+      // retained submap in its latest globally optimized pose.
+      map_endpoint = submap_poses.back() * latest_submap->T_origin_endpoint_R.cast<float>();
+      update_stop_marker();
 
       for (int i = 0; i < submap_ids.size(); i++) {
         submap_positions[i] = submap_poses[i].translation();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits>
 #include <memory>
 #include <vector>
 #include <iostream>
@@ -62,7 +63,14 @@ Eigen::Vector4d get_vec4(const void* x, const void* y, const void* z) {
 }
 
 static RawPoints::Ptr extract_raw_points(const PointCloud2& points_msg, const std::string& intensity_channel, const std::string& ring_channel) {
-  int num_points = points_msg.width * points_msg.height;
+  const uint64_t count = uint64_t(points_msg.width) * points_msg.height;
+  if (points_msg.is_bigendian || !points_msg.point_step || count > std::numeric_limits<int>::max() ||
+      uint64_t(points_msg.width) * points_msg.point_step != points_msg.row_step ||
+      uint64_t(points_msg.row_step) * points_msg.height > points_msg.data.size()) {
+    spdlog::warn("unsupported or truncated point cloud layout");
+    return nullptr;
+  }
+  const int num_points = static_cast<int>(count);
   auto raw_points = std::make_shared<RawPoints>();
   raw_points->stamp = to_sec(points_msg.header.stamp);
   if (num_points == 0) return raw_points;
@@ -101,6 +109,17 @@ static RawPoints::Ptr extract_raw_points(const PointCloud2& points_msg, const st
       continue;
     }
 
+    // Validate the scalar before its offset is used on every point, including
+    // the last one. A truncated timestamp cannot be checked after extraction.
+    const uint32_t width = field.datatype == PointField::FLOAT64 ? 8 :
+                           field.datatype >= PointField::INT32 ? 4 :
+                           field.datatype >= PointField::INT16 ? 2 : 1;
+    if (field.offset > points_msg.point_step || width > points_msg.point_step - field.offset ||
+        (found->second.first == &time_type && field.count != 1)) {
+      spdlog::warn("invalid point field layout: {}", field.name);
+      return nullptr;
+    }
+
     *found->second.first = field.datatype;
     *found->second.second = field.offset;
   }
@@ -110,7 +129,7 @@ static RawPoints::Ptr extract_raw_points(const PointCloud2& points_msg, const st
     return nullptr;
   }
 
-  if ((x_type != PointField::FLOAT32 && x_type != PointField::FLOAT64) || x_type != y_type || x_type != y_type) {
+  if ((x_type != PointField::FLOAT32 && x_type != PointField::FLOAT64) || x_type != y_type || x_type != z_type) {
     spdlog::warn("unsupported points type");
     return nullptr;
   }

@@ -59,6 +59,8 @@ std::optional<Eigen::Vector3d> SubmapGravityFeedback::advance(double stamp, doub
     return std::nullopt;
   }
 
+  // Don't make a large correction on the first scan after a gap.
+  dt = std::min(dt, 0.25);
   const double step = std::min(max_rate * dt, angle * (1.0 - std::exp(-dt / time_constant)));
   down = Eigen::AngleAxisd(step, axis.normalized()) * down;
   return down;

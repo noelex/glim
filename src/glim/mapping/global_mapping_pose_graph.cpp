@@ -1,4 +1,5 @@
 #include <glim/mapping/global_mapping_pose_graph.hpp>
+#include <glim/util/checked_output.hpp>
 
 #include <spdlog/spdlog.h>
 #include <boost/filesystem.hpp>
@@ -194,7 +195,7 @@ void GlobalMappingPoseGraph::optimize() {
   Callbacks::on_update_submaps(submaps);
 }
 
-void GlobalMappingPoseGraph::save(const std::string& path) {
+bool GlobalMappingPoseGraph::save(const std::string& path) {
   optimize();
 
   const bool external_artifact_writer = static_cast<bool>(Callbacks::save_map_artifacts);
@@ -208,7 +209,7 @@ void GlobalMappingPoseGraph::save(const std::string& path) {
     Callbacks::save_map_artifacts(path, snapshot, saved);
     if (!saved) {
       logger->error("cannot save map artifacts to {}", path);
-      return;
+      return false;
     }
   }
 
@@ -225,6 +226,7 @@ void GlobalMappingPoseGraph::save(const std::string& path) {
   ofs << "num_all_frames: " << std::accumulate(submaps.begin(), submaps.end(), 0, [](int sum, const SubMap::ConstPtr& submap) { return sum + submap->frames.size(); }) << std::endl;
 
   ofs << "num_matching_cost_factors: " << 0 << std::endl;
+  close_checked(ofs, path + "/graph.txt");
 
   std::ofstream odom_lidar_ofs(path + "/odom_lidar.txt");
   std::ofstream odom_imu_ofs(path + "/odom_imu.txt");
@@ -246,6 +248,16 @@ void GlobalMappingPoseGraph::save(const std::string& path) {
 
     submaps[i]->save((boost::format("%s/%06d") % path % i).str());
   }
+
+  close_checked(odom_lidar_ofs, path + "/odom_lidar.txt");
+  close_checked(odom_imu_ofs, path + "/odom_imu.txt");
+  if (!external_artifact_writer) {
+    close_checked(traj_lidar_ofs, path + "/traj_lidar.txt");
+    close_checked(traj_imu_ofs, path + "/traj_imu.txt");
+  }
+  logger->info("saving config");
+  GlobalConfig::instance()->dump(path + "/config");
+  return true;
 }
 
 gtsam_points::PointCloud::Ptr GlobalMappingPoseGraph::export_points() {

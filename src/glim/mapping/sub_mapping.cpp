@@ -293,10 +293,8 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
     }
 
     if (current != 0) {
-      int num_integrated = 0;
       const auto& integration_bias = estimate_gravity ? values->at<gtsam::imuBias::ConstantBias>(B(last)) : imu_bias;
-      const int imu_read_cursor = imu_integration->integrate_imu(odom_frames[last]->stamp, odom_frame->stamp, integration_bias, &num_integrated);
-      imu_integration->erase_imu_data(imu_read_cursor);
+      const int num_integrated = imu_integration->integrate_imu_for_factor(odom_frames[last]->stamp, odom_frame->stamp, integration_bias);
 
       const double dt = odom_frame->stamp - odom_frames[last]->stamp;
       gtsam::SharedNoiseModel bias_noise;

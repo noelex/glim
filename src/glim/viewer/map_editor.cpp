@@ -211,7 +211,12 @@ bool MapEditor::save_submaps(guik::ProgressInterface& progress, const std::strin
   for (size_t i = 0; i < submaps.size(); i++) {
     progress.set_title(fmt::format("Save submap {}/{}", i, submaps.size()));
     progress.increment();
-    submaps[i]->save(fmt::format("{}/{:06d}", save_path, i));
+    try {
+      submaps[i]->save(fmt::format("{}/{:06d}", save_path, i));
+    } catch (const std::exception& e) {
+      logger->error("Failed to save submap {}: {}", i, e.what());
+      return false;
+    }
   }
 
   return true;

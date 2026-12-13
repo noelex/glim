@@ -88,13 +88,14 @@ int AsyncGlobalMapping::workload() const {
   return input_submap_queue.size();
 }
 
-void AsyncGlobalMapping::save(const std::string& path) {
+bool AsyncGlobalMapping::save(const std::string& path) {
   set_continuous_optimization(false);
   logger->info("saving to {}...", path);
   std::lock_guard<std::mutex> lock(global_mapping_mutex);
   apply_graph_requests();
-  global_mapping->save(path);
+  if (!global_mapping->save(path)) return false;
   logger->info("saved");
+  return true;
 }
 
 gtsam_points::PointCloud::Ptr AsyncGlobalMapping::export_points() {
@@ -146,6 +147,7 @@ void AsyncGlobalMapping::run() {
   const auto mapping = std::dynamic_pointer_cast<GlobalMapping>(global_mapping);
 
   while (!kill_switch) {
+    const bool draining = end_of_sequence.load();
 #ifdef GLIM_USE_OPENCV
     auto images = input_image_queue.get_all_and_clear();
 #endif
@@ -157,7 +159,7 @@ void AsyncGlobalMapping::run() {
       images.empty() &&
 #endif
       imu_frames.empty() && submaps.empty()) {
-      if (end_of_sequence) {
+      if (draining) {
         break;
       }
 

@@ -50,6 +50,9 @@ public:
    */
   int integrate_imu(double start_time, double end_time, const gtsam::imuBias::ConstantBias& bias, int* num_integrated);
 
+  /// Consume the interval for a mapping factor. Return zero if the IMU stream was interrupted.
+  int integrate_imu_for_factor(double start_time, double end_time, const gtsam::imuBias::ConstantBias& bias);
+
   /**
    * @brief Integrate IMU measurements and predict IMU poses in a time range
    * @param start_time     Integration starting time

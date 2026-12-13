@@ -13,6 +13,8 @@ class logger;
 
 namespace glim {
 
+class OdometryHealth;
+
 /**
  * @brief Odometry estimation executor to wrap and asynchronously run OdometryEstimationBase
  * @note  All the exposed public methods are thread-safe
@@ -25,6 +27,7 @@ public:
    * @param odometry_estimation  Odometry estimation to be wrapped
    */
   AsyncOdometryEstimation(const std::shared_ptr<OdometryEstimationBase>& odometry_estimation, bool enable_imu);
+  AsyncOdometryEstimation(const std::shared_ptr<OdometryEstimationBase>& odometry_estimation, bool enable_imu, std::shared_ptr<OdometryHealth> health);
 
   /**
    * @brief Destroy the Async Odometry Estimation object
@@ -72,7 +75,7 @@ public:
   void get_results(std::vector<EstimationFrame::ConstPtr>& estimation_results, std::vector<EstimationFrame::ConstPtr>& marginalized_frames);
 
 private:
-  void run();
+  void run(OdometryHealth* health);
 
 private:
   std::atomic_bool kill_switch;      // Flag to stop the thread immediately (Hard kill switch)

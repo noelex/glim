@@ -97,6 +97,33 @@ int IMUIntegration::integrate_imu(double start_time, double end_time, const gtsa
   return cursor;
 }
 
+int IMUIntegration::integrate_imu_for_factor(double start_time, double end_time, const gtsam::imuBias::ConstantBias& bias) {
+  // Samples on either side of an outage must not count as continuous coverage.
+  constexpr double max_gap = 0.1;  // Same gap as TimeKeeper::validate_imu_stamp.
+  if (end_time - start_time > max_gap) {
+    double previous = start_time;
+    int cursor = 0;
+    bool interrupted = false;
+    for (const auto& imu : imu_queue) {
+      if (imu[0] > end_time) break;
+      ++cursor;
+      if (imu[0] <= previous) continue;
+      interrupted |= imu[0] - previous > max_gap;
+      previous = imu[0];
+    }
+    if (interrupted || end_time - previous > max_gap) {
+      imu_measurements->resetIntegrationAndSetBias(bias);
+      erase_imu_data(cursor);
+      return 0;
+    }
+  }
+
+  int count = 0;
+  const int cursor = integrate_imu(start_time, end_time, bias, &count);
+  erase_imu_data(cursor);
+  return count;
+}
+
 int IMUIntegration::integrate_imu(
   double start_time,
   double end_time,

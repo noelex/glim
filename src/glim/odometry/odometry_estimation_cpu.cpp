@@ -1,5 +1,7 @@
 #include <glim/odometry/odometry_estimation_cpu.hpp>
+#include <glim/odometry/odometry_health.hpp>
 
+#include <algorithm>
 #include <spdlog/spdlog.h>
 
 #include <gtsam/inference/Symbol.h>
@@ -110,6 +112,11 @@ gtsam::NonlinearFactorGraph OdometryEstimationCPU::create_factors(const int curr
     }
   }
 
+  if (matching_cost_factors.empty()) {
+    frames[current]->custom_data[OdometryHealth::no_lidar_support] = nullptr;
+    return {};
+  }
+
   gtsam::NonlinearFactorGraph graph;
   graph.add(matching_cost_factors);
 
@@ -148,10 +155,21 @@ gtsam::NonlinearFactorGraph OdometryEstimationCPU::create_factors(const int curr
   });
 #endif
 
+  // The smoother only sees the resulting pose factors. Inspect the actual
+  // scan matching factors here, before those pose factors are created.
+  using GICP = gtsam_points::IntegratedGICPFactor_<gtsam_points::iVox, gtsam_points::PointCloud>;
+  const bool unsupported = std::all_of(matching_cost_factors.begin(), matching_cost_factors.end(), [](const auto& factor) {
+    if (const auto* match = dynamic_cast<const GICP*>(factor.get())) return match->inlier_fraction() == 0.0;
+    if (const auto* match = dynamic_cast<const gtsam_points::IntegratedVGICPFactor*>(factor.get())) return match->inlier_fraction() == 0.0;
+    return false;
+  });
+  if (unsupported) frames[current]->custom_data[OdometryHealth::no_lidar_support] = nullptr;
+
   const Eigen::Isometry3d T_target_imu = Eigen::Isometry3d(values.at<gtsam::Pose3>(X(current)).matrix());
   Eigen::Isometry3d T_last_current = last_T_target_imu.inverse() * T_target_imu;
   T_last_current.linear() = Eigen::Quaterniond(T_last_current.linear()).normalized().toRotationMatrix();
   frames[current]->T_world_imu = frames[last]->T_world_imu * T_last_current;
+  OdometryHealth::validate(*frames[current]);
   new_values.insert_or_assign(X(current), gtsam::Pose3(frames[current]->T_world_imu.matrix()));
 
   gtsam::NonlinearFactorGraph factors;

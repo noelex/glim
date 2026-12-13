@@ -13,7 +13,7 @@
 #include <Eigen/Geometry>
 
 #include <gtsam_points/util/gtsam_migration.hpp>
-#include <glim/util/extension_module.hpp>
+#include <glim/viewer/live_mapping_viewer.hpp>
 #include <gtsam_points/util/runnning_statistics.hpp>
 
 namespace spdlog {
@@ -32,7 +32,7 @@ struct EstimationFrame;
 struct SubMapMemoryStats;
 struct FactorMemoryStats;
 
-class StandardViewer : public ExtensionModule {
+class StandardViewer : public LiveMappingViewer {
 public:
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
@@ -40,6 +40,7 @@ public:
   virtual ~StandardViewer();
 
   virtual bool ok() const override;
+  void set_mapping_state(State state, const std::string& reason, const std::string& save_error) override;
 
   void invoke(const std::function<void()>& task);
 
@@ -51,12 +52,22 @@ private:
 
   bool drawable_filter(const std::string& name);
   void drawable_selection();
+  void mapping_status_ui();
+  void update_stop_marker();
 
 private:
   std::atomic_bool viewer_started;
   std::atomic_bool request_to_terminate;
   std::atomic_bool kill_switch;
   std::thread thread;
+
+  // Accessed only on the viewer thread.
+  std::optional<State> mapping_state;
+  std::string stop_reason;
+  std::string save_error;
+  bool show_stop_dialog = false;
+  bool exit_after_save = false;
+  std::optional<Eigen::Isometry3f> map_endpoint;
 
   bool enable_backface_culling;
   Eigen::Vector2f backface_culling_range;

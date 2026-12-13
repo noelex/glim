@@ -86,7 +86,7 @@ public:
   virtual GraphEditState graph_edit_state() const override;
   virtual void merge_sessions(const SessionMergeOptions& options) override;
 
-  virtual void save(const std::string& path) override;
+  virtual bool save(const std::string& path) override;
   virtual gtsam_points::PointCloud::Ptr export_points() override;
   std::optional<std::vector<ExportSubMap>> export_submaps() const;
 

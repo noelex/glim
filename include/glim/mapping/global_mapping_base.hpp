@@ -93,7 +93,7 @@ public:
    * @brief Save the mapping result
    * @param path  Save path
    */
-  virtual void save(const std::string& path) {}
+  virtual bool save(const std::string& path) { return false; }
 
   /**
    * @brief Export all the submap points

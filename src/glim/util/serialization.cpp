@@ -1,4 +1,5 @@
 #include <glim/util/serialization.hpp>
+#include <glim/util/checked_output.hpp>
 
 #include <spdlog/spdlog.h>
 #include <gtsam/base/serialization.h>
@@ -6,10 +7,29 @@
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 
 namespace glim {
+namespace {
+template <typename T>
+void write_archive(const T& data, const std::string& path) {
+  std::ofstream stream(path, std::ios::binary);
+  if (!stream) throw std::runtime_error("failed to open " + path);
+  try {
+    gtsam::serializeToBinaryStream(data, stream);
+  } catch (const boost::archive::archive_exception& e) {
+    // Retrying with fewer factors cannot fix a disk error.
+    if (!stream || e.code == boost::archive::archive_exception::output_stream_error) {
+      throw std::runtime_error("failed to write " + path);
+    }
+    throw;
+  } catch (const std::exception& e) {
+    throw std::runtime_error("failed to serialize " + path + ": " + e.what());
+  }
+  close_checked(stream, path);
+}
+}  // namespace
 
 void serializeToBinaryFile(const gtsam::NonlinearFactorGraph& graph, const std::string& path, bool only_serializable) {
   try {
-    gtsam::serializeToBinaryFile(graph, path);
+    write_archive(graph, path);
     return;
   } catch (boost::archive::archive_exception e) {
     spdlog::warn("failed to serialize factor graph!!");
@@ -32,12 +52,12 @@ void serializeToBinaryFile(const gtsam::NonlinearFactorGraph& graph, const std::
     }
   }
 
-  gtsam::serializeToBinaryFile(ser, path);
+  write_archive(ser, path);
 }
 
 void serializeToBinaryFile(const gtsam::Values& values, const std::string& path, bool only_serializable) {
   try {
-    gtsam::serializeToBinaryFile(values, path);
+    write_archive(values, path);
     return;
   } catch (boost::archive::archive_exception e) {
     spdlog::warn("failed to serialize values!!");
@@ -61,7 +81,7 @@ void serializeToBinaryFile(const gtsam::Values& values, const std::string& path,
     }
   }
 
-  gtsam::serializeToBinaryFile(ser, path);
+  write_archive(ser, path);
 }
 
 }  // namespace glim

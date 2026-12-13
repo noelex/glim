@@ -1,4 +1,5 @@
 #include <glim/mapping/sub_map.hpp>
+#include <glim/util/checked_output.hpp>
 
 #include <fstream>
 #include <iomanip>
@@ -81,7 +82,23 @@ void SubMap::save(const std::string& path) const {
     }
   }
 
+  close_checked(ofs, path + "/data.txt");
+  close_checked(ofs_imu_rate, path + "/imu_rate.txt");
   frame->save_compact(path);
+
+  // PointCloud::save_compact does not return stream errors.
+  const auto check = [&](const std::string& name, size_t stride) {
+    const auto file = path + "/" + name + ".bin";
+    if (boost::filesystem::file_size(file) != frame->size() * stride) {
+      throw std::runtime_error("incomplete submap data in " + file);
+    }
+  };
+  if (frame->points) check("points_compact", sizeof(Eigen::Vector3f));
+  if (frame->times) check("times_compact", sizeof(float));
+  if (frame->normals) check("normals_compact", sizeof(Eigen::Vector3f));
+  if (frame->covs) check("covs_compact", sizeof(float) * 6);
+  if (frame->intensities) check("intensities_compact", sizeof(float));
+  for (const auto& attrib : frame->aux_attributes) check("aux_" + attrib.first, attrib.second.first);
 }
 
 namespace {

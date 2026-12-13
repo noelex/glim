@@ -61,8 +61,84 @@ bool StandardViewer::drawable_filter(const std::string& name) {
   return true;
 }
 
+void StandardViewer::mapping_status_ui() {
+  if (stop_reason.empty()) return;
+
+  const char* status = "Saving...";
+  switch (*mapping_state) {
+    case State::Saved: status = "Data saved"; break;
+    case State::RecordingOnly: status = "Recording saved. No map was generated."; break;
+    case State::NoData: status = "No data was recorded."; break;
+    case State::SaveFailed: status = "Save failed"; break;
+    default: break;
+  }
+
+  const auto size = ImGui::GetIO().DisplaySize;
+  const float unit = ImGui::GetFontSize();
+  const auto exit = [this] {
+    exit_after_save = true;
+    request_to_terminate = true;
+  };
+  const auto details = [&] {
+    ImGui::TextWrapped("%s", stop_reason.c_str());
+    if (!save_error.empty() && save_error != stop_reason) ImGui::TextWrapped("%s", save_error.c_str());
+  };
+
+  ImGui::SetNextWindowPos({size.x * 0.5f, 8}, ImGuiCond_Always, {0.5f, 0});
+  ImGui::SetNextWindowSize({std::min(size.x - 16, 56 * unit), 0});
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.58f, 0.075f, 0.085f, 0.98f));
+  ImGui::Begin("##mapping_stopped", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
+  ImGui::PopStyleColor();
+  ImGui::AlignTextToFramePadding();
+  ImGui::Text("Mapping stopped  |  %s", status);
+  if (!exit_after_save) {
+    if (map_endpoint) {
+      ImGui::SameLine();
+      if (ImGui::Button("Locate stop")) guik::LightViewer::instance()->lookat(*map_endpoint);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Exit")) exit();
+  } else {
+    ImGui::SameLine();
+    ImGui::TextUnformatted("Exiting after save...");
+  }
+  details();
+  ImGui::End();
+
+  if (show_stop_dialog) {
+    ImGui::OpenPopup("Mapping stopped");
+    show_stop_dialog = false;
+  }
+  ImGui::SetNextWindowPos({size.x * 0.5f, size.y * 0.5f}, ImGuiCond_Appearing, {0.5f, 0.5f});
+  ImGui::SetNextWindowSize({std::min(size.x - 16, 34 * unit), 0});
+  if (ImGui::BeginPopupModal("Mapping stopped", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+    ImGui::TextColored({1.0f, 0.48f, 0.34f, 1.0f}, "Mapping and recording have stopped.");
+    ImGui::Spacing();
+    details();
+    ImGui::Separator();
+    ImGui::TextWrapped("%s", status);
+    if (*mapping_state == State::Saving) ImGui::TextWrapped("You can inspect the map now. Exit will wait for saving to finish.");
+    if (map_endpoint) ImGui::TextWrapped("The orange marker shows the last mapped position.");
+    ImGui::Spacing();
+    if (ImGui::Button("Inspect Map", {10 * unit, 0})) {
+      if (map_endpoint) guik::LightViewer::instance()->lookat(*map_endpoint);
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SetItemDefaultFocus();
+    ImGui::SameLine();
+    if (ImGui::Button("Exit", {7 * unit, 0})) {
+      ImGui::CloseCurrentPopup();
+      exit();
+    }
+    ImGui::EndPopup();
+  }
+}
+
 void StandardViewer::drawable_selection() {
   auto viewer = guik::LightViewer::instance();
+  mapping_status_ui();
+  const bool read_only = mapping_state && *mapping_state != State::Waiting && *mapping_state != State::Mapping;
 
   ImGui::SetWindowPos("images", {1800, 60}, ImGuiCond_FirstUseEver);
   ImGui::SetWindowPos("logging", {1800, 950}, ImGuiCond_FirstUseEver);
@@ -71,6 +147,10 @@ void StandardViewer::drawable_selection() {
   ImGui::Begin("selection", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
   ImGui::PopStyleColor();
 
+  if (mapping_state == State::Waiting) ImGui::TextUnformatted("Waiting for stable sensor data...");
+  if (mapping_state == State::Mapping) ImGui::TextColored({0.36f, 0.95f, 0.55f, 1.0f}, "Mapping");
+  if (mapping_state == State::Saving && stop_reason.empty()) ImGui::TextUnformatted("Saving...");
+  ImGui::BeginDisabled(!stop_reason.empty());
   if (ImGui::Checkbox("track", &track)) {
     if (track) {
       guik::LightViewer::instance()->reset_center();
@@ -103,6 +183,7 @@ void StandardViewer::drawable_selection() {
   ImGui::Checkbox("keyframes##odom", &show_odometry_keyframes);
   ImGui::SameLine();
   ImGui::Checkbox("factors##odom", &show_odometry_factors);
+  ImGui::EndDisabled();
 
   ImGui::Separator();
   bool show_mapping = show_submaps || show_factors;
@@ -111,9 +192,11 @@ void StandardViewer::drawable_selection() {
   }
 
   ImGui::SameLine();
+  ImGui::BeginDisabled(read_only);
   if (ImGui::Button("Tools")) {
     show_mapping_tools = true;
   }
+  ImGui::EndDisabled();
 
   ImGui::SameLine();
   if (ImGui::Button("Mem stats")) {
@@ -286,7 +369,7 @@ void StandardViewer::drawable_selection() {
     ImGui::End();
   }
 
-  if (show_mapping_tools) {
+  if (show_mapping_tools && !read_only) {
     ImGui::Begin("mapping tools", &show_mapping_tools, ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::DragFloat("Min overlap", &min_overlap, 0.01f, 0.01f, 1.0f);
     if (ImGui::Button("Find overlapping submaps")) {

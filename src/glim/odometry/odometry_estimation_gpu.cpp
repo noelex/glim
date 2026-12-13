@@ -1,5 +1,7 @@
 #include <glim/odometry/odometry_estimation_gpu.hpp>
+#include <glim/odometry/odometry_health.hpp>
 
+#include <algorithm>
 #include <spdlog/spdlog.h>
 
 #include <gtsam/inference/Symbol.h>
@@ -108,6 +110,18 @@ void OdometryEstimationGPU::create_frame(EstimationFrame::Ptr& new_frame) {
 
 void OdometryEstimationGPU::update_frames(const int current, const gtsam::NonlinearFactorGraph& new_factors) {
   OdometryEstimationIMU::update_frames(current, new_factors);
+
+  // iSAM2 linearizes new factors during update. Read their cached counts
+  // here, including both fixed keyframes and active targets at every level.
+  if (current > 0) {
+    const bool supported = std::any_of(new_factors.begin(), new_factors.end(), [current](const auto& factor) {
+      const auto* match = dynamic_cast<const gtsam_points::IntegratedVGICPFactorGPU*>(factor.get());
+      return match && match->keys().back() == X(current) && match->num_inliers() > 0;
+    });
+    if (!supported) frames[current]->custom_data[OdometryHealth::no_lidar_support] = nullptr;
+  }
+  // An empty target cannot serve as a keyframe for the next scan.
+  if (frames[current]->voxelmaps.empty()) return;
 
   const auto params = static_cast<OdometryEstimationGPUParams*>(this->params.get());
   switch (params->keyframe_strategy) {

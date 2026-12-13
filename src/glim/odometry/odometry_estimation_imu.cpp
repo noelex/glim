@@ -1,4 +1,5 @@
 #include <glim/odometry/odometry_estimation_imu.hpp>
+#include <glim/odometry/odometry_health.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -198,6 +199,7 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
     new_frame->v_world_imu = init_state->v_world_imu;
     new_frame->imu_bias = init_state->imu_bias;
     new_frame->raw_frame = raw_frame;
+    OdometryHealth::validate(*new_frame);
 
     // Transform points into IMU frame
     std::vector<Eigen::Vector4d> points_imu(raw_frame->size());
@@ -256,6 +258,13 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
   gtsam::FixedLagSmootherKeyTimestampMap new_stamps;
 
   const double last_stamp = frames[last]->stamp;
+  const bool after_gap = raw_frame->stamp - last_stamp >= params->smoother_lag;
+  // Some drivers flush individual packets after a gap. Wait for a usable scan
+  // before advancing the window past all its registration targets.
+  if (after_gap && raw_frame->size() < 100) {
+    logger->debug("skipping sparse scan after a gap (stamp={} points={})", raw_frame->stamp, raw_frame->size());
+    return nullptr;
+  }
   const auto last_T_world_imu_ = smoother->calculateEstimate<gtsam::Pose3>(X(last));
   const auto last_T_world_imu = gtsam::Pose3(last_T_world_imu_.rotation().normalized(), last_T_world_imu_.translation());
   const auto last_v_world_imu = smoother->calculateEstimate<gtsam::Vector3>(V(last));
@@ -268,23 +277,21 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
       imu_integration->set_gravity_direction(*down);
     }
   }
-  int num_imu_integrated = 0;
-  const int imu_read_cursor = imu_integration->integrate_imu(last_stamp, raw_frame->stamp, last_imu_bias, &num_imu_integrated);
-  imu_integration->erase_imu_data(imu_read_cursor);
+  const int num_imu_integrated = imu_integration->integrate_imu_for_factor(last_stamp, raw_frame->stamp, last_imu_bias);
   logger->trace("num_imu_integrated={}", num_imu_integrated);
 
-  // IMU state prediction
-  gtsam::NavState predicted_nav_world_imu = imu_integration->integrated_measurements().predict(last_nav_world_imu, last_imu_bias);
-  gtsam::Pose3 predicted_T_world_imu = predicted_nav_world_imu.pose();
-  gtsam::Vector3 predicted_v_world_imu = predicted_nav_world_imu.velocity();
-
-  // Overwrite the predicted state with the last states if no IMU data is available
-  if (num_imu_integrated < 2 && last > 1) {
+  // A gap longer than the smoother lag can leave only the last frame active.
+  const bool has_imu = num_imu_integrated >= 2;
+  const bool can_extrapolate = last > marginalized_cursor && !after_gap;
+  gtsam::NavState predicted_nav_world_imu = last_nav_world_imu;
+  if (has_imu) {
+    predicted_nav_world_imu = imu_integration->integrated_measurements().predict(last_nav_world_imu, last_imu_bias);
+  } else if (can_extrapolate) {
     const Eigen::Isometry3d T_delta = frames[last - 1]->T_world_imu.inverse() * frames[last]->T_world_imu;
-    predicted_T_world_imu = gtsam::Pose3((frames[last]->T_world_imu * T_delta).matrix());
-    predicted_v_world_imu = frames[last]->v_world_imu;
-    predicted_nav_world_imu = gtsam::NavState(predicted_T_world_imu, predicted_v_world_imu);
+    predicted_nav_world_imu = gtsam::NavState(gtsam::Pose3((frames[last]->T_world_imu * T_delta).matrix()), last_v_world_imu);
   }
+  const gtsam::Pose3 predicted_T_world_imu = predicted_nav_world_imu.pose();
+  const gtsam::Vector3 predicted_v_world_imu = predicted_nav_world_imu.velocity();
 
   new_stamps[X(current)] = raw_frame->stamp;
   new_stamps[V(current)] = raw_frame->stamp;
@@ -307,12 +314,15 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
 
   // Create IMU factor
   gtsam::ImuFactor::shared_ptr imu_factor;
-  if (num_imu_integrated >= 2) {
+  if (has_imu) {
     imu_factor = gtsam::make_shared<gtsam::ImuFactor>(X(last), V(last), X(current), V(current), B(last), imu_integration->integrated_measurements());
     new_factors.add(imu_factor);
   } else {
-    logger->warn("insufficient number of IMU data between LiDAR scans!! (odometry_estimation)");
-    logger->warn("t_last={:.6f} t_current={:.6f} num_imu={}", last_stamp, raw_frame->stamp, num_imu_integrated);
+    logger->warn("skipping IMU prediction, {} (t_last={:.6f} t_current={:.6f} num_imu={})",
+                 can_extrapolate ? "extrapolating from two frames" : "keeping last pose and velocity",
+                 last_stamp,
+                 raw_frame->stamp,
+                 num_imu_integrated);
     new_factors.add(gtsam::BetweenFactor<gtsam::Vector3>(V(last), V(current), gtsam::Vector3::Zero(), gtsam::noiseModel::Isotropic::Sigma(3, 1.0)));
   }
 
@@ -332,6 +342,7 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
   new_frame->v_world_imu = predicted_v_world_imu;
   new_frame->imu_bias = last_imu_bias.vector();
   new_frame->raw_frame = raw_frame;
+  OdometryHealth::validate(*new_frame);
 
   if (params->save_imu_rate_trajectory) {
     new_frame->imu_rate_trajectory.resize(8, pred_imu_times.size());
@@ -448,13 +459,15 @@ void OdometryEstimationIMU::update_frames(int current, const gtsam::NonlinearFac
       frames[i]->T_world_lidar = T_world_imu * T_imu_lidar;
       frames[i]->v_world_imu = v_world_imu;
       frames[i]->imu_bias = imu_bias;
+      OdometryHealth::validate(*frames[i]);
     } catch (std::out_of_range& e) {
       logger->error("caught {}", e.what());
       logger->error("current={}", current);
       logger->error("marginalized_cursor={}", marginalized_cursor);
       Callbacks::on_smoother_corruption(frames[current]->stamp);
-      fallback_smoother();
-      break;
+      // calculateEstimate has already retried with the fallback smoother.
+      // Never publish a partially updated window if that retry failed.
+      throw;
     }
   }
 

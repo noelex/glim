@@ -313,8 +313,12 @@ std::shared_ptr<glim::GlobalMapping> OfflineViewer::load_map(guik::ProgressInter
 bool OfflineViewer::save_map(guik::ProgressInterface& progress, const std::string& path) {
   progress.set_title("Save map");
   progress.set_text("Now saving");
-  async_global_mapping->save(path);
-  return true;
+  try {
+    return async_global_mapping->save(path);
+  } catch (const std::exception& e) {
+    logger->error("Failed to save map: {}", e.what());
+    return false;
+  }
 }
 
 bool OfflineViewer::export_map(guik::ProgressInterface& progress, const std::string& path) {

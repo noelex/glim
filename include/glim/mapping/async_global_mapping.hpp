@@ -71,7 +71,7 @@ public:
    * @note  This method may not be thread-safe and is expected to be called after join()
    * @param path    Save path
    */
-  void save(const std::string& path);
+  bool save(const std::string& path);
 
   gtsam_points::PointCloud::Ptr export_points();
 

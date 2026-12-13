@@ -1,4 +1,5 @@
 #include <glim/mapping/global_mapping.hpp>
+#include <glim/util/checked_output.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -430,9 +431,7 @@ void GlobalMapping::insert_submap(const SubMap::Ptr& submap) {
       const double stampL = submaps[last]->frames.back()->stamp;
       const double stampR = submaps[current]->frames.front()->stamp;
 
-      int num_integrated;
-      const int imu_read_cursor = imu_integration->integrate_imu(stampL, stampR, imu_biasL, &num_integrated);
-      imu_integration->erase_imu_data(imu_read_cursor);
+      const int num_integrated = imu_integration->integrate_imu_for_factor(stampL, stampR, imu_biasL);
 
       if (num_integrated < 2) {
         logger->warn("insufficient IMU data between submaps (global_mapping)!!");
@@ -1188,10 +1187,10 @@ gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2_impl(
   return result;
 }
 
-void GlobalMapping::save(const std::string& path) {
+bool GlobalMapping::save(const std::string& path) {
   if (edit_state != GraphEditState::IDLE) {
     logger->error("cannot save while graph editing is in progress");
-    return;
+    return false;
   }
 
   optimize();
@@ -1222,7 +1221,7 @@ void GlobalMapping::save(const std::string& path) {
     write_graph_metadata(graph_text, metadata);
   } catch (const std::exception& e) {
     logger->error("cannot save inconsistent graph: {}", e.what());
-    return;
+    return false;
   }
 
   if (external_artifact_writer) {
@@ -1230,7 +1229,7 @@ void GlobalMapping::save(const std::string& path) {
     Callbacks::save_map_artifacts(path, *export_submaps(), saved);
     if (!saved) {
       logger->error("cannot save map artifacts to {}", path);
-      return;
+      return false;
     }
   }
 
@@ -1240,10 +1239,7 @@ void GlobalMapping::save(const std::string& path) {
 
   std::ofstream ofs(path + "/graph.txt");
   ofs << graph_text.str();
-  ofs.close();
-  if (!ofs) {
-    throw std::runtime_error("failed to write " + path + "/graph.txt");
-  }
+  close_checked(ofs, path + "/graph.txt");
 
   std::ofstream odom_lidar_ofs(path + "/odom_lidar.txt");
   std::ofstream odom_imu_ofs(path + "/odom_imu.txt");
@@ -1268,8 +1264,15 @@ void GlobalMapping::save(const std::string& path) {
     submaps[i]->save((boost::format("%s/%06d") % path % i).str());
   }
 
+  close_checked(odom_lidar_ofs, path + "/odom_lidar.txt");
+  close_checked(odom_imu_ofs, path + "/odom_imu.txt");
+  if (!external_artifact_writer) {
+    close_checked(traj_lidar_ofs, path + "/traj_lidar.txt");
+    close_checked(traj_imu_ofs, path + "/traj_imu.txt");
+  }
   logger->info("saving config");
   GlobalConfig::instance()->dump(path + "/config");
+  return true;
 }
 
 std::optional<std::vector<ExportSubMap>> GlobalMapping::export_submaps() const {

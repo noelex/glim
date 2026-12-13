@@ -1,4 +1,5 @@
 #include <glim/util/config.hpp>
+#include <glim/util/checked_output.hpp>
 
 #include <boost/filesystem.hpp>
 #include <glim/util/config_impl.hpp>
@@ -41,6 +42,7 @@ void Config::save(const std::string& path) const {
 
   std::ofstream ofs(path);
   ofs << std::setw(2) << json << std::endl;
+  close_checked(ofs, path);
 }
 
 DEFINE_CONFIG_IO_SPECIALIZATION(bool)
