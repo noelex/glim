@@ -1,4 +1,5 @@
 #include <glim/viewer/standard_viewer.hpp>
+#include "mapping_capacity.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -124,6 +125,12 @@ bool StandardViewer::ok() const {
 
 void StandardViewer::set_mapping_state(State state, const std::string& reason, const std::string& error) {
   invoke([this, state, reason, error] {
+    if (state == State::Mapping && mapping_state != State::Mapping) {
+      capacity = std::make_unique<MappingCapacity>(MappingCapacity::from_config());
+      next_memory_sample = 0.0;
+    } else if (state != State::Mapping) {
+      capacity.reset();
+    }
     mapping_state = state;
     save_error = error;
     if (state == State::Saving || !reason.empty()) show_mapping_tools = false;

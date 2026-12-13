@@ -1,4 +1,5 @@
 #include <glim/viewer/standard_viewer.hpp>
+#include "mapping_capacity.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -152,6 +153,13 @@ void StandardViewer::set_callbacks() {
       viewer->update_drawable("current_frame", cloud_buffer, shader_setting.add("point_scale", 2.0f));
       viewer->update_drawable("current_coord", glk::Primitives::coordinate_system(), guik::VertexColor(pose * Eigen::UniformScaling<float>(1.5f)));
       viewer->update_drawable("frame_" + std::to_string(new_frame->id), cloud_buffer, shader_setting_rainbow);
+    });
+  });
+
+  OdometryEstimationCallbacks::on_update_new_frame.add([this](const EstimationFrame::ConstPtr& frame) {
+    const Eigen::Vector2d position = frame->T_world_sensor().translation().head<2>();
+    invoke([this, stamp = frame->stamp, position] {
+      if (capacity) capacity->add_odometry(stamp, position);
     });
   });
 
@@ -395,6 +403,7 @@ void StandardViewer::set_callbacks() {
     gtsam_points::PointCloud::ConstPtr frame = keyframe->frame;
 
     invoke([this, id, keyframe, frame] {
+      if (capacity) capacity->add_keyframe(keyframe->stamp);
       auto viewer = guik::LightViewer::instance();
       auto sub_viewer = viewer->sub_viewer("submap");
 
@@ -492,8 +501,8 @@ void StandardViewer::set_callbacks() {
     // To safely pass it to the UI thread (pass-by-value of Eigen classes can crash) wrap it in a shared_ptr
     const std::shared_ptr<Eigen::Isometry3d> T_world_origin(new Eigen::Isometry3d(submap->T_world_origin));
 
-    invoke([this, submap, T_world_origin] {
-      const double stamp_endpoint_R = submap->odom_frames.back()->stamp;
+    const double stamp_endpoint_R = submap->odom_frames.back()->stamp;
+    invoke([this, submap, T_world_origin, stamp_endpoint_R] {
       const Eigen::Isometry3d T_world_endpoint_R = (*T_world_origin) * submap->T_origin_endpoint_R;
       trajectory->update_anchor(stamp_endpoint_R, T_world_endpoint_R);
 
@@ -527,7 +536,9 @@ void StandardViewer::set_callbacks() {
         shader_setting.add("dynamic_object", 0).make_transparent();
       }
 
-      total_gl_bytes += cloud_buffer->memory_usage();
+      const size_t render_bytes = cloud_buffer->memory_usage();
+      total_gl_bytes += render_bytes;
+      if (capacity && capacity->enabled()) capacity->add_submap(*submap, render_bytes);
       viewer->update_drawable("submap_" + std::to_string(submap->id), cloud_buffer, shader_setting);
     });
   });

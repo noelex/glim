@@ -103,6 +103,7 @@ private:
   std::shared_ptr<gtsam::NonlinearFactorGraph> create_matching_cost_factors(int current) const;
   gtsam::NonlinearFactorGraph create_overlapping_factors(const gtsam::Values& values, const gtsam::NonlinearFactorGraph& factors, double min_overlap) const;
 
+  void append_gpu_matching_costs(gtsam::NonlinearFactorGraph& graph, int target, int source, const std::vector<int>& levels = {}) const;
   void append_matching_costs(gtsam::NonlinearFactorGraph& graph, const std::vector<MatchingCostRecord>& factors, int start_from_frame_id) const;
   void update_submaps();
   bool optimize_step(bool full, OptimizationState* loop = nullptr);

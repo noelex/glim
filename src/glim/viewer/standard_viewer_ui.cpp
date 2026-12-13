@@ -1,8 +1,13 @@
 #include <glim/viewer/standard_viewer.hpp>
+#include "mapping_capacity.hpp"
 
+#include <fmt/format.h>
 #include <spdlog/spdlog.h>
 
 #include <gtsam_points/config.hpp>
+#ifdef GTSAM_POINTS_USE_CUDA
+#include <gtsam_points/cuda/cuda_memory.hpp>
+#endif
 #include <gtsam_points/types/point_cloud_cpu.hpp>
 
 #include <glim/odometry/callbacks.hpp>
@@ -135,6 +140,46 @@ void StandardViewer::mapping_status_ui() {
   }
 }
 
+void StandardViewer::mapping_capacity_ui() {
+#ifdef GTSAM_POINTS_USE_CUDA
+  if (capacity->enabled() && ImGui::GetTime() >= next_memory_sample) {
+    size_t free = 0, total = 0;
+    gtsam_points::cuda_mem_get_info(&free, &total);
+    capacity->update_memory(free, total);
+    next_memory_sample = ImGui::GetTime() + 1.0;
+  }
+#endif
+  const auto distance_label = [](double meters) {
+    return meters < 1000 ? fmt::format("{:.0f} m", meters) : fmt::format("{:.2f} km", meters / 1000);
+  };
+  const double distance = capacity->distance();
+  const auto remaining = capacity->remaining_distance();
+  if (!remaining) {
+    ImGui::Text("Distance   %s", distance_label(distance).c_str());
+    return;
+  }
+
+  const double total = distance + *remaining;
+  const double left = total > 0 ? *remaining / total : 0;
+  const ImVec4 color = left <= 0.05 ? ImVec4(1.0f, 0.33f, 0.28f, 1.0f) :
+                       left <= 0.15 ? ImVec4(1.0f, 0.57f, 0.20f, 1.0f) :
+                       left <= 0.30 ? ImVec4(1.0f, 0.83f, 0.28f, 1.0f) : ImVec4(0.36f, 0.95f, 0.55f, 1.0f);
+  ImGui::Text("Distance   %s / ~%s", distance_label(distance).c_str(), distance_label(total).c_str());
+  ImGui::PushStyleColor(ImGuiCol_PlotHistogram, color);
+  ImGui::ProgressBar(1.0 - left, {-1, 0}, distance > 0 && left > 0.99 ? "<1%" : nullptr);
+  ImGui::PopStyleColor();
+  if (ImGui::IsItemHovered()) ImGui::SetTooltip("Estimated from GPU memory and keyframe spacing.\nTime uses recent walking speed and excludes stops.");
+  ImGui::Text("Remaining  ~%s", distance_label(*remaining).c_str());
+  if (const auto seconds = capacity->remaining_seconds()) {
+    ImGui::SameLine();
+    if (*seconds < 60) ImGui::TextUnformatted("|  <1 min");
+    else ImGui::Text("|  ~%.0f min", *seconds / 60);
+  }
+  if (left <= 0.05) ImGui::TextColored(color, "Low GPU memory. Stop and save.");
+  else if (left <= 0.15) ImGui::TextColored(color, "Finish this loop and save soon.");
+  else if (left <= 0.30) ImGui::TextColored(color, "Plan to finish this session.");
+}
+
 void StandardViewer::drawable_selection() {
   auto viewer = guik::LightViewer::instance();
   mapping_status_ui();
@@ -148,7 +193,11 @@ void StandardViewer::drawable_selection() {
   ImGui::PopStyleColor();
 
   if (mapping_state == State::Waiting) ImGui::TextUnformatted("Waiting for stable sensor data...");
-  if (mapping_state == State::Mapping) ImGui::TextColored({0.36f, 0.95f, 0.55f, 1.0f}, "Mapping");
+  if (mapping_state == State::Mapping) {
+    ImGui::TextColored({0.36f, 0.95f, 0.55f, 1.0f}, "Mapping");
+    mapping_capacity_ui();
+    ImGui::Separator();
+  }
   if (mapping_state == State::Saving && stop_reason.empty()) ImGui::TextUnformatted("Saving...");
   ImGui::BeginDisabled(!stop_reason.empty());
   if (ImGui::Checkbox("track", &track)) {

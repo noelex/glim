@@ -585,12 +585,7 @@ gtsam::NonlinearFactorGraph GlobalMapping::create_overlapping_factors(const gtsa
       }
 #ifdef GTSAM_POINTS_USE_CUDA
       else if (std::dynamic_pointer_cast<gtsam_points::GaussianVoxelMapGPU>(submaps[i]->voxelmaps.back()) && subsampled_submaps[j]->points_gpu) {
-        const auto stream_buffer = std::any_cast<std::shared_ptr<gtsam_points::StreamTempBufferRoundRobin>>(stream_buffer_roundrobin)->get_stream_buffer();
-        const auto& stream = stream_buffer.first;
-        const auto& buffer = stream_buffer.second;
-        for (const auto& voxelmap : submaps[i]->voxelmaps) {
-          overlapping_factors.emplace_shared<gtsam_points::IntegratedVGICPFactorGPU>(X(i), X(j), voxelmap, subsampled_submaps[j], stream, buffer);
-        }
+        append_gpu_matching_costs(overlapping_factors, i, j);
       }
 #endif
       else {
@@ -603,6 +598,21 @@ gtsam::NonlinearFactorGraph GlobalMapping::create_overlapping_factors(const gtsa
 
   return overlapping_factors;
 }
+
+#ifdef GTSAM_POINTS_USE_CUDA
+void GlobalMapping::append_gpu_matching_costs(gtsam::NonlinearFactorGraph& graph, int target, int source, const std::vector<int>& levels) const {
+  const auto [stream, buffer] = std::any_cast<std::shared_ptr<gtsam_points::StreamTempBufferRoundRobin>>(stream_buffer_roundrobin)->get_stream_buffer();
+  const auto& pyramid = submaps[target]->voxelmaps;
+  // Global factors live for the entire session. Generate source indices on
+  // demand, including when rebuilding a saved graph or adding overlap edges.
+  for (size_t i = 0; i < (levels.empty() ? pyramid.size() : levels.size()); ++i) {
+    const auto& voxelmap = pyramid.at(levels.empty() ? i : levels[i]);
+    auto factor = gtsam::make_shared<gtsam_points::IntegratedVGICPFactorGPU>(X(target), X(source), voxelmap, subsampled_submaps[source], stream, buffer);
+    factor->disable_inlier_cache();
+    graph.push_back(factor);
+  }
+}
+#endif
 
 void GlobalMapping::append_matching_costs(
   gtsam::NonlinearFactorGraph& graph,
@@ -624,13 +634,7 @@ void GlobalMapping::append_matching_costs(
       }
       if (params.enable_gpu) {
 #ifdef GTSAM_POINTS_USE_CUDA
-        const auto stream_buffer = std::any_cast<std::shared_ptr<gtsam_points::StreamTempBufferRoundRobin>>(stream_buffer_roundrobin)->get_stream_buffer();
-        const auto& stream = stream_buffer.first;
-        const auto& buffer = stream_buffer.second;
-
-        for (int level : levels) {
-          graph.emplace_shared<gtsam_points::IntegratedVGICPFactorGPU>(X(first), X(second), pyramid.at(level), subsampled_submaps[second], stream, buffer);
-        }
+        append_gpu_matching_costs(graph, first, second, levels);
 #else
         logger->warn("GPU is enabled but gtsam_points was built without CUDA!!");
 #endif
@@ -1036,12 +1040,7 @@ std::shared_ptr<gtsam::NonlinearFactorGraph> GlobalMapping::create_matching_cost
     }
 #ifdef GTSAM_POINTS_USE_CUDA
     else if (params.registration_error_factor_type == "VGICP_GPU") {
-      const auto stream_buffer = std::any_cast<std::shared_ptr<gtsam_points::StreamTempBufferRoundRobin>>(stream_buffer_roundrobin)->get_stream_buffer();
-      const auto& stream = stream_buffer.first;
-      const auto& buffer = stream_buffer.second;
-      for (const auto& voxelmap : submaps[i]->voxelmaps) {
-        factors->emplace_shared<gtsam_points::IntegratedVGICPFactorGPU>(X(i), X(current), voxelmap, subsampled_submaps[current], stream, buffer);
-      }
+      append_gpu_matching_costs(*factors, i, current);
     }
 #endif
     else {

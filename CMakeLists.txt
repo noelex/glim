@@ -166,6 +166,7 @@ endforeach()
 if(BUILD_WITH_VIEWER)
   # Standard viewer
   add_library(standard_viewer SHARED
+    src/glim/viewer/mapping_capacity.cpp
     src/glim/viewer/standard_viewer.cpp
     src/glim/viewer/standard_viewer_ui.cpp
     src/glim/viewer/standard_viewer_callbacks.cpp
@@ -272,6 +273,12 @@ if(DEFINED ENV{ROS_VERSION})
   if($ENV{ROS_VERSION} EQUAL 2)
     # ROS2
     find_package(ament_cmake REQUIRED)
+    if(BUILD_TESTING AND BUILD_WITH_VIEWER)
+      find_package(ament_cmake_gtest REQUIRED)
+      ament_add_gtest(mapping_capacity_test test/mapping_capacity_test.cpp src/glim/viewer/mapping_capacity.cpp)
+      target_include_directories(mapping_capacity_test PRIVATE src/glim/viewer)
+      target_link_libraries(mapping_capacity_test Eigen3::Eigen)
+    endif()
     install(DIRECTORY config DESTINATION share/glim)
     ament_export_include_directories(include ${EIGEN3_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
     ament_export_libraries(${glim_LIBRARIES} ${GTSAM_LIBRARIES} fmt spdlog::spdlog)

@@ -27,6 +27,7 @@ class NonlinearFactor;
 namespace glim {
 
 class TrajectoryManager;
+class MappingCapacity;
 struct EstimationFrame;
 
 struct SubMapMemoryStats;
@@ -53,6 +54,7 @@ private:
   bool drawable_filter(const std::string& name);
   void drawable_selection();
   void mapping_status_ui();
+  void mapping_capacity_ui();
   void update_stop_marker();
 
 private:
@@ -63,6 +65,8 @@ private:
 
   // Accessed only on the viewer thread.
   std::optional<State> mapping_state;
+  std::unique_ptr<MappingCapacity> capacity;
+  double next_memory_sample = 0.0;
   std::string stop_reason;
   std::string save_error;
   bool show_stop_dialog = false;

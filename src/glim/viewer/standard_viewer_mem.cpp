@@ -1,4 +1,10 @@
 #include <glim/viewer/standard_viewer_mem.hpp>
+#include "mapping_capacity.hpp"
+
+#include <cmath>
+#include <glim/mapping/sub_mapping.hpp>
+#include <glim/mapping/global_mapping.hpp>
+#include <glim/util/config.hpp>
 
 #include <gtsam_points/config.hpp>
 #include <gtsam_points/types/gaussian_voxelmap_cpu.hpp>
@@ -11,6 +17,37 @@
 #endif
 
 namespace glim {
+
+namespace {
+constexpr size_t voxel_bytes = sizeof(int) + sizeof(Eigen::Vector3f) + sizeof(Eigen::Matrix3f) + sizeof(float);
+}
+
+MappingCapacity::Params MappingCapacity::from_config() {
+#ifdef GTSAM_POINTS_USE_CUDA
+  const Config ros(GlobalConfig::get_config_path("config_ros"));
+  if (!ros.param<bool>("glim_ros", "enable_global_mapping", true)) return {};
+  const GlobalMappingParams global;
+  if (!global.enable_gpu) return {};
+  const SubMappingParams local;
+  // OVERLAP has no distance threshold. Seed it with the shift that leaves
+  // the requested overlap along one axis of a coarse keyframe voxel.
+  const double coarse = local.keyframe_voxel_resolution * std::pow(local.keyframe_voxelmap_scaling_factor, local.keyframe_voxelmap_levels - 1);
+  const double spacing = local.keyframe_update_strategy == "DISPLACEMENT" ? local.keyframe_update_interval_trans : coarse * (1.0 - local.max_keyframe_overlap);
+  // prepare_submap reuses the original GPU cloud at full sampling rate.
+  const double extra_source = global.randomsampling_rate > 0.99 ? 0.0 : global.randomsampling_rate;
+  double bytes = 0;
+  if (local.submap_target_num_points > 0) {
+    // GPU cloud (XYZ, normal, covariance, intensity), viewer (two float4
+    // attributes and intensity), and initially one occupied voxel per point.
+    const double points = local.submap_target_num_points;
+    bytes = points * (16 * (1.0 + extra_source) + 9) * sizeof(float);
+    bytes += global.submap_voxelmap_levels * (16384 * sizeof(gtsam_points::VoxelBucket) + points * voxel_bytes);
+  }
+  return {local.max_num_keyframes, spacing, bytes, extra_source};
+#else
+  return {};
+#endif
+}
 
 size_t get_mem_stats_cpu(const PreprocessedFrame& frame) {
   size_t bytes = 0;
@@ -73,11 +110,16 @@ size_t get_mem_stats_gpu(const gtsam_points::GaussianVoxelMap* voxelmap) {
   if (!v) {
     return 0;
   }
-  constexpr size_t voxel_size = sizeof(int) + sizeof(Eigen::Vector3f) + sizeof(Eigen::Matrix3f);
-  return v->voxelmap_info.num_voxels * voxel_size + v->voxelmap_info.num_buckets * sizeof(gtsam_points::VoxelBucket);
+  return v->voxelmap_info.num_voxels * voxel_bytes + v->voxelmap_info.num_buckets * sizeof(gtsam_points::VoxelBucket);
 #else
   return 0;  // GPU voxel maps are not supported without CUDA
 #endif
+}
+
+void MappingCapacity::add_submap(const SubMap& submap, size_t render_bytes) {
+  size_t bytes = get_mem_stats_gpu(*submap.frame) * (1.0 + params.extra_source_fraction);
+  for (const auto& voxelmap : submap.voxelmaps) bytes += get_mem_stats_gpu(voxelmap.get());
+  add_submap(bytes + render_bytes);
 }
 
 size_t get_mem_stats_cpu(const EstimationFrame& frame) {
