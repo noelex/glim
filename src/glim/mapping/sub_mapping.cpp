@@ -385,6 +385,9 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
           }
 
           auto factor = gtsam::make_shared<gtsam_points::IntegratedVGICPFactorGPU>(X(keyframe_indices[i]), X(current), voxelmap, keyframes.back()->frame, stream, buffer);
+          if (estimate_gravity) {
+            factor->enable_relative_linearization();
+          }
           graph->add(factor);
         }
       }
