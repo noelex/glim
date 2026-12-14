@@ -8,7 +8,7 @@
 namespace glim {
 namespace {
 constexpr double degree = 0.017453292519943295;
-constexpr double max_age = 30.0;  // Includes the smoother lag and the local mapping delay.
+constexpr double max_target_age = 30.0;  // Includes the smoother lag and the local mapping delay.
 constexpr double max_disagreement = 6.0 * degree;  // Three times the submap uncertainty floor.
 constexpr double time_constant = 5.0;
 constexpr double max_rate = 0.5 * degree;
@@ -26,7 +26,6 @@ void SubmapGravityFeedback::observe(const SubMap& submap) {
   }
 
   target.reset();
-  const bool fresh = stamp - last_stamp <= max_age;
   last_stamp = stamp;
   const auto& center = submap.origin_odom_frame();
   if (!submap.gravity || center->frame_id != FrameID::IMU) {
@@ -41,7 +40,8 @@ void SubmapGravityFeedback::observe(const SubMap& submap) {
     previous.reset();
     return;
   }
-  if (fresh && previous && sample.dot(*previous) >= std::cos(max_disagreement)) {
+  // Long submaps can outlast the previous target. Check age only when applying the new target.
+  if (previous && sample.dot(*previous) >= std::cos(max_disagreement)) {
     target = (sample + *previous).normalized();
   }
   previous = sample;
@@ -49,7 +49,7 @@ void SubmapGravityFeedback::observe(const SubMap& submap) {
 
 std::optional<Eigen::Vector3d> SubmapGravityFeedback::advance(double stamp, double dt) {
   std::lock_guard<std::mutex> lock(mutex);
-  if (!target || !std::isfinite(stamp) || stamp < last_stamp || stamp - last_stamp > max_age || !(dt > 0.0)) {
+  if (!target || !std::isfinite(stamp) || stamp < last_stamp || stamp - last_stamp > max_target_age || !(dt > 0.0)) {
     return std::nullopt;
   }
 
