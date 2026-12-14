@@ -32,6 +32,7 @@
 #include <glim/common/cloud_covariance_estimation.hpp>
 #include <glim/mapping/callbacks.hpp>
 #include <glim/mapping/pose3_gauge_factor.hpp>
+#include "submap_convergence.hpp"
 
 #ifdef GTSAM_USE_TBB
 #include <tbb/task_arena.h>
@@ -517,6 +518,9 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
   Callbacks::on_optimize_submap(*graph, *values);
   gtsam_points::LevenbergMarquardtExtParams lm_params;
   lm_params.setMaxIterations(20);
+  if (params.enable_gravity_estimation && odom_frames.front()->frame_id == FrameID::IMU && params.registration_error_factor_type == "VGICP_GPU") {
+    lm_params.termination_criteria = SubmapConvergence(odom_frames.size());
+  }
   if (Callbacks::on_optimization_status) {
     lm_params.callback = [](const gtsam_points::LevenbergMarquardtOptimizationStatus& status, const gtsam::Values& values) { Callbacks::on_optimization_status(status, values); };
   }
