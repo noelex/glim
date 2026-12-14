@@ -49,6 +49,7 @@ using Callbacks = SubMappingCallbacks;
 namespace {
 constexpr double degrees_to_radians = 0.017453292519943295;
 constexpr double gravity_sigma_floor = 2.0 * degrees_to_radians;
+constexpr double minimum_imu_duration = 1.0;  // Seconds covered by valid IMU factors.
 constexpr double minimum_imu_coverage = 0.8;
 
 SubMap::GravityObservation gravity_observation(const gtsam_points::LevenbergMarquardtOptimizerExt& optimizer, gtsam::Key center) {
@@ -558,6 +559,8 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
       logger->info("gravity submap={} skipped: optimization failed", submap_count);
     } else if (duration <= 0.0 || imu_covered_duration < minimum_imu_coverage * duration) {
       logger->info("gravity submap={} skipped: IMU factor coverage={:.3f}/{:.3f} s", submap_count, imu_covered_duration, duration);
+    } else if (imu_covered_duration < minimum_imu_duration) {
+      logger->info("gravity submap={} skipped: IMU factor duration={:.3f} s below {:.1f} s", submap_count, imu_covered_duration, minimum_imu_duration);
     } else {
       try {
         const auto covariance_start = std::chrono::steady_clock::now();
