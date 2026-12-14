@@ -11,7 +11,7 @@ void MappingCapacity::add_odometry(double stamp, const Eigen::Vector2d& position
   if (!position.allFinite() || !std::isfinite(stamp) || stamp <= last_stamp) return;
 
   // Sample over half a second so small stationary pose fluctuations do not
-  // accumulate as walking distance. Never bridge an interruption in odometry.
+  // accumulate as distance traveled. Never bridge an interruption in odometry.
   const double dt = stamp - last_stamp;
   if (last_stamp >= 0 && dt < 0.5) return;
   const double step = (position - last_position).norm();
@@ -21,7 +21,7 @@ void MappingCapacity::add_odometry(double stamp, const Eigen::Vector2d& position
   if (moving) {
     traveled += step;
     moving_seconds += dt;
-    // Start with the mean walking speed, then favor the last 20 moving seconds.
+    // Start with the mean speed, then favor the last 20 moving seconds.
     speed += dt / std::min(20.0, moving_seconds) * (step / dt - speed);
     if (moving_seconds >= 3.0 && traveled >= 2.0) {
       if (auto remaining = remaining_distance()) time_estimate = *remaining / speed;
@@ -47,7 +47,7 @@ void MappingCapacity::add_keyframe(double stamp) {
   // The first available block boundary after a gap only restores the baseline.
   const double meters = last_keyframe_distance - block_start.value_or(last_keyframe_distance);
   block_start = last_keyframe_distance;
-  if (meters <= 0.0) return;  // Stationary scans consume capacity but do not predict walking distance.
+  if (meters <= 0.0) return;  // Stationary scans consume capacity but do not predict travel distance.
   measured_meters += meters;
   ++measured_blocks;
   recent_spacing += (meters / params.keyframes_per_submap - recent_spacing) / std::min(10.0, measured_blocks + 1.0);

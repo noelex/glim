@@ -125,11 +125,11 @@ bool StandardViewer::ok() const {
 
 void StandardViewer::set_mapping_state(State state, const std::string& reason, const std::string& error) {
   invoke([this, state, reason, error] {
-    if (state == State::Mapping && mapping_state != State::Mapping) {
+    if (state != State::Mapping && state != State::Replay) {
+      capacity.reset();
+    } else if (mapping_state != state) {
       capacity = std::make_unique<MappingCapacity>(MappingCapacity::from_config());
       next_memory_sample = 0.0;
-    } else if (state != State::Mapping) {
-      capacity.reset();
     }
     mapping_state = state;
     save_error = error;

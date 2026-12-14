@@ -168,12 +168,16 @@ void StandardViewer::mapping_capacity_ui() {
   ImGui::PushStyleColor(ImGuiCol_PlotHistogram, color);
   ImGui::ProgressBar(1.0 - left, {-1, 0}, distance > 0 && left > 0.99 ? "<1%" : nullptr);
   ImGui::PopStyleColor();
-  if (ImGui::IsItemHovered()) ImGui::SetTooltip("Estimated from GPU memory and keyframe spacing.\nTime uses recent walking speed and excludes stops.");
+  if (ImGui::IsItemHovered()) ImGui::SetTooltip("Estimated from GPU memory and keyframe spacing.\nTime uses recent speed and excludes stops.");
   ImGui::Text("Remaining  ~%s", distance_label(*remaining).c_str());
   if (const auto seconds = capacity->remaining_seconds()) {
     ImGui::SameLine();
     if (*seconds < 60) ImGui::TextUnformatted("|  <1 min");
     else ImGui::Text("|  ~%.0f min", *seconds / 60);
+  }
+  if (mapping_state == State::Replay) {
+    if (left <= 0.05) ImGui::TextColored(color, "Low GPU memory.");
+    return;
   }
   if (left <= 0.05) ImGui::TextColored(color, "Low GPU memory. Stop and save.");
   else if (left <= 0.15) ImGui::TextColored(color, "Finish this loop and save soon.");
@@ -183,7 +187,8 @@ void StandardViewer::mapping_capacity_ui() {
 void StandardViewer::drawable_selection() {
   auto viewer = guik::LightViewer::instance();
   mapping_status_ui();
-  const bool read_only = mapping_state && *mapping_state != State::Waiting && *mapping_state != State::Mapping;
+  const bool mapping = mapping_state == State::Mapping || mapping_state == State::Replay;
+  const bool read_only = mapping_state && *mapping_state != State::Waiting && !mapping;
 
   ImGui::SetWindowPos("images", {1800, 60}, ImGuiCond_FirstUseEver);
   ImGui::SetWindowPos("logging", {1800, 950}, ImGuiCond_FirstUseEver);
@@ -193,8 +198,9 @@ void StandardViewer::drawable_selection() {
   ImGui::PopStyleColor();
 
   if (mapping_state == State::Waiting) ImGui::TextUnformatted("Waiting for stable sensor data...");
-  if (mapping_state == State::Mapping) {
-    ImGui::TextColored({0.36f, 0.95f, 0.55f, 1.0f}, "Mapping");
+  if (mapping) {
+    const char* title = mapping_state == State::Replay ? "Replay  |  Mapping capacity" : "Mapping";
+    ImGui::TextColored({0.36f, 0.95f, 0.55f, 1.0f}, "%s", title);
     mapping_capacity_ui();
     ImGui::Separator();
   }
