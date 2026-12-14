@@ -1,0 +1,95 @@
+#pragma once
+
+#include "submap_navigation.hpp"
+#include "submap_pruning.hpp"
+#include <array>
+#include <string>
+#include <Eigen/Geometry>
+#include <imgui.h>
+
+namespace glim {
+class InteractiveViewer;
+
+// Owned by the viewer and accessed only on its UI thread.
+class SubmapInspector {
+public:
+  explicit SubmapInspector(InteractiveViewer& owner) : v(owner) {}
+  void controls();
+  void register_ui();
+  void reset();
+  void set_recordings(const std::vector<RegistrationSession>& recordings);
+  void map_changed();
+  void poses_changed();
+  bool visible(int id) const;
+  bool selectable(int id) const;
+  bool show_drawable(int id) const;
+  bool highlight_cloud(int id) const { return highlighted == id && !isolated; }
+  int session(int id) const;
+  Eigen::Vector4f color(int id) const;
+  void style_cloud(int id);
+  void sync_highlight();
+
+  void pruning_controls();
+  void pruning_menu(int id);
+  void reset_pruning();
+  bool selected_for_pruning(int id) const;
+  std::vector<SubmapRange> prune_ranges() const;
+  bool pruning_open = false;
+
+  bool offline = false;
+  bool popup_requested = false;
+  bool isolated = false;
+
+private:
+  static constexpr ImU32 magenta = IM_COL32(255, 0, 255, 255);
+  static constexpr ImU32 hover_color = IM_COL32(60, 225, 255, 255);
+  enum class Scroll { Center, Edge, Keep };
+  void draw();
+  void open_context(int id);
+  void sync_input();
+  void switch_map(int map);
+  void select(int id, Scroll scroll = Scroll::Center);
+  void jump(int id);
+  void focus(int id);
+  void timeline();
+  void pruning_window();
+  void pruning_changed();
+  void tooltip(int id, bool candidates) const;
+  void draw_markers(const inspector::Projection& projection);
+  void handle_mouse(const inspector::Projection& projection);
+  int point_at_cursor(Eigen::Vector3f* position = nullptr) const;
+  void invalidate_hover();
+  void update_highlight(int id, bool isolate);
+
+  InteractiveViewer& v;
+  int highlighted = -1;
+  std::vector<SubmapRange> sessions;
+  std::vector<int> recording;
+  std::vector<bool> hidden;
+  int active_map = 0;
+  bool show_other = false;
+  bool follow = false;
+  std::array<inspector::Timeline, 2> maps;
+  std::array<inspector::PruningState, 2> pruning;
+  bool hide_selected_submaps = false;
+  inspector::Timeline& current() { return maps[active_map]; }
+  const inspector::Timeline& current() const { return maps[active_map]; }
+  int hover_id = -1;
+  int timeline_hover = -1;
+  int pressed_id = -1;
+  int pressed_button = -1;
+  bool pressed_ctrl = false;
+  int timeline_pressed = -1;
+  float drag_offset = 0;
+  std::array<char, 16> jump_input{};
+  std::string message;
+  double message_until = 0;
+  std::vector<inspector::Marker> markers;
+  inspector::Candidates candidates;
+  inspector::Candidates selected_candidates;
+  int camera_target = -1;
+  Eigen::Vector3f camera_start = Eigen::Vector3f::Zero();
+  double camera_since = 0;
+};
+
+}  // namespace glim

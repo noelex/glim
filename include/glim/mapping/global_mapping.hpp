@@ -95,6 +95,7 @@ public:
    * @param path Input dump path
    */
   bool load(const std::string& path);
+  const std::vector<RegistrationSession>& recordings() const { return registration_sessions; }
 
 private:
   void prepare_submap(const SubMap::Ptr& submap, const RegistrationParams& registration);

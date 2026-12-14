@@ -1,4 +1,5 @@
 #include <glim/viewer/offline_viewer.hpp>
+#include "submap_inspector.hpp"
 
 #include <boost/filesystem.hpp>
 #include <gtsam_points/config.hpp>
@@ -20,6 +21,7 @@ OfflineViewer::OfflineViewer(const std::string& init_map_path, const std::string
 OfflineViewer::~OfflineViewer() {}
 
 void OfflineViewer::setup_ui() {
+  inspector->offline = true;
   auto viewer = guik::LightViewer::instance();
   viewer->register_ui_callback("main_menu", [this] { main_menu(); });
 
@@ -307,6 +309,7 @@ std::shared_ptr<glim::GlobalMapping> OfflineViewer::load_map(guik::ProgressInter
     return nullptr;
   }
 
+  invoke([this, recordings = global_mapping->recordings()] { inspector->set_recordings(recordings); });
   return global_mapping;
 }
 

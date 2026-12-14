@@ -1,4 +1,5 @@
 #include <glim/viewer/interactive_viewer.hpp>
+#include "submap_inspector.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -32,7 +33,6 @@
 
 #include <glk/thin_lines.hpp>
 #include <glk/pointcloud_buffer.hpp>
-#include <glk/primitives/primitives.hpp>
 #include <guik/spdlog_sink.hpp>
 #include <guik/viewer/light_viewer.hpp>
 
@@ -40,6 +40,27 @@ namespace glim {
 using gtsam::symbol_shorthand::X;
 
 namespace {
+
+class SubmapCloud final : public glk::PointCloudBuffer {
+public:
+  SubmapCloud(const SubMap& submap, const SubmapInspector& inspector)
+  : PointCloudBuffer(submap.frame->points, submap.frame->size()), id(submap.id), inspector(inspector) {}
+
+  void draw(glk::GLSLShader& shader) const override {
+    if (!ebo_id() || !inspector.highlight_cloud(id)) return PointCloudBuffer::draw(shader);
+
+    // Both highlight passes need the same points. Drawing the full cloud leaves
+    // the partial rendering cursor and its shuffled index buffer intact.
+    if (!size()) return;
+    bind(shader);
+    glDrawArrays(GL_POINTS, 0, size());
+    unbind(shader);
+  }
+
+private:
+  const int id;
+  const SubmapInspector& inspector;
+};
 
 std::vector<std::tuple<InteractiveViewer::FactorType, std::uint64_t, std::uint64_t>> extract_display_factors(const gtsam::NonlinearFactorGraph& factors) {
   std::vector<std::tuple<InteractiveViewer::FactorType, std::uint64_t, std::uint64_t>> display_factors;
@@ -87,23 +108,14 @@ InteractiveViewer::InteractiveViewer() : logger(create_module_logger("viewer")) 
   draw_traj = false;
   draw_points = true;
   draw_factors = true;
-  draw_spheres = true;
+  inspector = std::make_unique<SubmapInspector>(*this);
 
   min_overlap = 0.2f;
   cont_optimize = false;
 
   needs_session_merge = false;
   current_graph_edit_state = GraphEditState::IDLE;
-  prune_selection_mode = false;
-  show_submap_pruning_window = false;
-  hide_selected_submaps = false;
-  prune_source_session = false;
-  show_other_session = false;
   session_merge_in_progress = false;
-  prune_range_start = -1;
-  prune_range_end = -1;
-  prune_start_input = 0;
-  prune_end_input = 0;
   candidate_orphaned_subgraph_count = 0;
 
   enable_partial_rendering = config.param("interactive_viewer", "enable_partial_rendering", false);
@@ -167,8 +179,7 @@ void InteractiveViewer::viewer_loop() {
   }
 
   viewer->register_ui_callback("selection", [this] { drawable_selection(); });
-  viewer->register_ui_callback("submap_pruning", [this] { draw_submap_pruning_window(); });
-  viewer->register_ui_callback("on_click", [this] { on_click(); });
+  inspector->register_ui();
   viewer->register_ui_callback("context_menu", [this] { context_menu(); });
   viewer->register_ui_callback("run_modals", [this] { run_modals(); });
   viewer->register_ui_callback("logging", guik::create_logger_ui(glim::get_ringbuffer_sink(), 0.5));
@@ -182,31 +193,25 @@ void InteractiveViewer::viewer_loop() {
       return false;
     }
 
-    if (!draw_traj && starts_with(name, "traj")) {
+    // Each trajectory drawable spans multiple submaps. The inspector draws
+    // the highlighted submap's own segment separately during isolation.
+    if ((!draw_traj || inspector->isolated) && starts_with(name, "traj")) {
       return false;
     }
 
     if (!draw_points && starts_with(name, "submap_")) {
       return false;
     }
-    if (!draw_factors && name == "factors") {
+    if ((!draw_factors || inspector->isolated) && name == "factors") {
       return false;
     }
-    if (!draw_spheres && starts_with(name, "sphere_")) {
-      return false;
-    }
-
-    for (const auto* prefix : {"submap_", "coord_", "sphere_"}) {
+    for (const auto* prefix : {"submap_", "traj_"}) {
       if (starts_with(name, prefix)) {
-        const int submap_id = std::stoi(name.substr(std::char_traits<char>::length(prefix)));
-        const bool other_session = show_submap_pruning_window && !show_other_session && current_graph_edit_state.load() == GraphEditState::SESSION_MERGE_PENDING &&
-                                   is_source_submap(submap_id) != prune_source_session;
-        if (is_unavailable_submap(submap_id) || (hide_selected_submaps && is_selected_for_pruning(submap_id)) || other_session) {
-          return false;
-        }
+        const int id = std::stoi(name.substr(std::char_traits<char>::length(prefix)));
+        return inspector->show_drawable(id);
       }
     }
-
+    if (name == "inspector_occluded") return draw_points && !inspector->isolated;
     return true;
   });
 
@@ -222,11 +227,15 @@ void InteractiveViewer::viewer_loop() {
       request_to_terminate = true;
     }
 
-    std::lock_guard<std::mutex> lock(invoke_queue_mutex);
-    for (const auto& task : invoke_queue) {
-      task();
+    std::vector<std::function<void()>> tasks;
+    {
+      std::lock_guard<std::mutex> lock(invoke_queue_mutex);
+      tasks.swap(invoke_queue);
     }
-    invoke_queue.clear();
+    for (const auto& task : tasks) task();
+    // Batch insertion callbacks from a map load instead of rebuilding all
+    // preceding point and trajectory drawables once per inserted submap.
+    if (scene_dirty) update_viewer();
   }
 
   manual_loop_close_modal.reset();
@@ -267,15 +276,17 @@ void InteractiveViewer::drawable_selection() {
   }
   show_note("Color mode for rendering submaps.\n- RAINBOW=Altitude encoding color\n- INTENSITY=Point intensity\n- SESSION=Session ID");
 
-  ImGui::Checkbox("Trajectory", &draw_traj);
+  bool visibility_changed = ImGui::Checkbox("Trajectory", &draw_traj);
   ImGui::SameLine();
-  ImGui::Checkbox("Submaps", &draw_points);
+  const float second_column = ImGui::GetCursorPosX();
+  visibility_changed |= ImGui::Checkbox("Submaps", &draw_points);
 
-  ImGui::Checkbox("Factors", &draw_factors);
-  ImGui::SameLine();
-  ImGui::Checkbox("Spheres", &draw_spheres);
+  visibility_changed |= ImGui::Checkbox("Factors", &draw_factors);
+  ImGui::SameLine(second_column);
+  visibility_changed |= ImGui::Checkbox("Current scan", &draw_current);
+  if (visibility_changed && enable_partial_rendering) guik::viewer()->clear_partial_rendering();
 
-  ImGui::Checkbox("Current scan", &draw_current);
+  inspector->controls();
 
   if (ImGui::BeginMenu("Display settings")) {
     bool do_update_viewer = false;
@@ -296,10 +307,10 @@ void InteractiveViewer::drawable_selection() {
       }
 
       // Update existing submap buffers
-      for (int i = 0;; i++) {
+      for (int i = 0; i < submaps.size(); i++) {
         auto found = viewer->find_drawable("submap_" + std::to_string(i));
         if (!found.first) {
-          break;
+          continue;
         }
 
         auto cb = std::dynamic_pointer_cast<const glk::PointCloudBuffer>(found.second);
@@ -312,6 +323,7 @@ void InteractiveViewer::drawable_selection() {
           cloud_buffer->disable_partial_rendering();
           found.first->add("dynamic_object", 1);
         }
+        inspector->style_cloud(i);
       }
     }
 
@@ -352,31 +364,8 @@ void InteractiveViewer::drawable_selection() {
     ImGui::Separator();
 
     ImGui::BeginDisabled(session_merge_in_progress);
-    if (ImGui::BeginTable("pruning", 2, ImGuiTableFlags_SizingFixedFit)) {
-      const auto pruning_row = [this](const char* label, bool source, const std::vector<SubmapRange>& ranges) {
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        if (ImGui::Button(label)) {
-          prune_source_session = source;
-          show_submap_pruning_window = true;
-          prune_selection_mode = true;
-          show_other_session = false;
-          prune_range_start = -1;
-          prune_range_end = -1;
-          prune_start_input = -1;
-          prune_end_input = -1;
-        }
-        ImGui::TableNextColumn();
-        ImGui::Text("%d selected", count_selected_submaps(ranges));
-      };
-
-      pruning_row("Prune current map...", false, normalized_target_prune_ranges);
-      pruning_row("Prune incoming map...", true, normalized_source_prune_ranges);
-      ImGui::EndTable();
-    }
-
+    inspector->pruning_controls();
     ImGui::Separator();
-    ImGui::Spacing();
 
     const bool target_empty = !has_remaining_submaps(false);
     const bool source_empty = !has_remaining_submaps(true);
@@ -433,108 +422,6 @@ void InteractiveViewer::draw_continuous_optimization(bool graph_editing) {
   }
 }
 
-void InteractiveViewer::draw_submap_pruning_window() {
-  if (!show_submap_pruning_window) {
-    return;
-  }
-
-  if (current_graph_edit_state != GraphEditState::SESSION_MERGE_PENDING || session_merge_in_progress) {
-    show_submap_pruning_window = false;
-    prune_selection_mode = false;
-    return;
-  }
-
-  ImGui::SetNextWindowSize(ImVec2(470.0f, 300.0f), ImGuiCond_FirstUseEver);
-  if (!ImGui::Begin("Submap Pruning", &show_submap_pruning_window)) {
-    ImGui::End();
-    if (!show_submap_pruning_window) {
-      prune_selection_mode = false;
-    }
-    return;
-  }
-
-  auto& requested_prune_ranges = prune_source_session ? requested_source_prune_ranges : requested_target_prune_ranges;
-  const auto& normalized_prune_ranges = prune_source_session ? normalized_source_prune_ranges : normalized_target_prune_ranges;
-
-  ImGui::TextWrapped("Right-click a submap in the %s map to set range endpoints.", prune_source_session ? "incoming" : "current");
-
-  ImGui::SetNextItemWidth(80.0f);
-  if (ImGui::InputInt("Start", &prune_start_input)) {
-    prune_range_start = -1;
-  }
-  ImGui::SameLine();
-  ImGui::SetNextItemWidth(80.0f);
-  if (ImGui::InputInt("End", &prune_end_input)) {
-    prune_range_end = -1;
-  }
-  ImGui::SameLine();
-  if (ImGui::Button("Add")) {
-    if (add_prune_range(prune_start_input, prune_end_input)) {
-      prune_range_start = -1;
-      prune_range_end = -1;
-      update_viewer();
-    }
-  }
-
-  ImGui::TextUnformatted("Prune ranges");
-  ImGui::BeginChild("prune_ranges", ImVec2(0.0f, 140.0f), true);
-  if (requested_prune_ranges.empty()) {
-    ImGui::TextDisabled("No ranges selected");
-  }
-
-  bool ranges_changed = false;
-  for (int i = 0; i < requested_prune_ranges.size(); i++) {
-    ImGui::PushID(i);
-    int endpoints[2] = {requested_prune_ranges[i].first, requested_prune_ranges[i].last};
-    ImGui::SetNextItemWidth(180.0f);
-    if (ImGui::InputInt2("##prune_range", endpoints)) {
-      if (is_prune_endpoint(endpoints[0]) && is_prune_endpoint(endpoints[1])) {
-        if (endpoints[0] > endpoints[1]) {
-          std::swap(endpoints[0], endpoints[1]);
-        }
-        requested_prune_ranges[i] = {endpoints[0], endpoints[1]};
-        ranges_changed = true;
-      } else {
-        logger->warn("invalid prune range [{}, {}]", endpoints[0], endpoints[1]);
-      }
-    }
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Remove")) {
-      requested_prune_ranges.erase(requested_prune_ranges.begin() + i);
-      ranges_changed = true;
-      i--;
-    }
-    ImGui::PopID();
-  }
-  ImGui::EndChild();
-
-  if (ranges_changed) {
-    update_normalized_prune_ranges();
-    update_viewer();
-  }
-
-  if (ImGui::Checkbox("Hide selected submaps", &hide_selected_submaps)) {
-    update_viewer();
-  }
-  ImGui::Checkbox(prune_source_session ? "Show current map" : "Show incoming map", &show_other_session);
-  ImGui::Text("Selected: %d submaps", count_selected_submaps(normalized_prune_ranges));
-
-  ImGui::End();
-  if (!show_submap_pruning_window) {
-    prune_selection_mode = false;
-  }
-}
-
-bool InteractiveViewer::is_prune_endpoint(int submap_id) const {
-  if (submap_id < 0 || submap_id >= submaps.size() || submaps.empty()) {
-    return false;
-  }
-  if (is_source_submap(submap_id) != prune_source_session) {
-    return false;
-  }
-  return !is_unavailable_submap(submap_id);
-}
-
 bool InteractiveViewer::is_unavailable_submap(int submap_id) const {
   return submap_id >= 0 && submap_id < unavailable_submap_mask.size() && unavailable_submap_mask[submap_id];
 }
@@ -547,74 +434,13 @@ bool InteractiveViewer::is_source_submap(int submap_id) const {
   return submap_id >= 0 && submap_id < submaps.size() && !submaps.empty() && submaps[submap_id]->session_id == submaps.back()->session_id;
 }
 
-bool InteractiveViewer::is_selected_for_pruning(int submap_id) const {
-  const auto contains = [submap_id](const std::vector<SubmapRange>& ranges) {
-    return std::any_of(ranges.begin(), ranges.end(), [submap_id](const SubmapRange& range) { return range.first <= submap_id && submap_id <= range.last; });
-  };
-  return contains(normalized_target_prune_ranges) || contains(normalized_source_prune_ranges);
-}
-
-int InteractiveViewer::count_selected_submaps(const std::vector<SubmapRange>& ranges) const {
-  int count = 0;
-  for (const int id : submap_ranges_to_ids(ranges)) {
-    if (id < submaps.size() && !is_unavailable_submap(id)) {
-      count++;
-    }
-  }
-  return count;
-}
-
 bool InteractiveViewer::has_remaining_submaps(bool source) const {
   for (const auto& submap : submaps) {
-    if (is_source_submap(submap->id) == source && !is_unavailable_submap(submap->id) && !is_selected_for_pruning(submap->id)) {
+    if (is_source_submap(submap->id) == source && !is_unavailable_submap(submap->id) && !inspector->selected_for_pruning(submap->id)) {
       return true;
     }
   }
   return false;
-}
-
-void InteractiveViewer::update_normalized_prune_ranges() {
-  if (prune_source_session) {
-    normalized_source_prune_ranges = normalize_submap_ranges(requested_source_prune_ranges);
-  } else {
-    normalized_target_prune_ranges = normalize_submap_ranges(requested_target_prune_ranges);
-  }
-}
-
-bool InteractiveViewer::add_prune_range(int first, int last) {
-  if (!is_prune_endpoint(first) || !is_prune_endpoint(last)) {
-    logger->warn("prune range endpoints must be active submaps in the selected map");
-    return false;
-  }
-  if (first > last) {
-    std::swap(first, last);
-  }
-
-  auto& requested_prune_ranges = prune_source_session ? requested_source_prune_ranges : requested_target_prune_ranges;
-  requested_prune_ranges.push_back({first, last});
-  update_normalized_prune_ranges();
-  return true;
-}
-
-void InteractiveViewer::set_prune_endpoint(int submap_id, bool start) {
-  if (!is_prune_endpoint(submap_id)) {
-    logger->warn("submap {} cannot be used as a prune range endpoint", submap_id);
-    return;
-  }
-
-  if (start) {
-    prune_range_start = submap_id;
-    prune_start_input = submap_id;
-  } else {
-    prune_range_end = submap_id;
-    prune_end_input = submap_id;
-  }
-
-  if (prune_range_start >= 0 && prune_range_end >= 0 && add_prune_range(prune_range_start, prune_range_end)) {
-    prune_range_start = -1;
-    prune_range_end = -1;
-    update_viewer();
-  }
 }
 
 void InteractiveViewer::begin_session_merge() {
@@ -622,19 +448,13 @@ void InteractiveViewer::begin_session_merge() {
     return;
   }
 
-  const int source_session_id = submaps.back()->session_id;
   std::vector<SubMap::ConstPtr> target_submaps;
   std::vector<SubMap::ConstPtr> source_submaps;
-  // Preprocess exactly the submaps that will remain in the merge candidate.
+  // Preview filters do not affect the merge. Only explicit pruning removes submaps.
   for (const auto& submap : submaps) {
-    const bool unavailable = is_unavailable_submap(submap->id);
-    if (submap->session_id == source_session_id) {
-      if (!unavailable && !is_selected_for_pruning(submap->id)) {
-        source_submaps.push_back(submap);
-      }
-    } else if (!unavailable && !is_selected_for_pruning(submap->id)) {
-      target_submaps.push_back(submap);
-    }
+    if (is_unavailable_submap(submap->id) || inspector->selected_for_pruning(submap->id)) continue;
+    auto& remaining = is_source_submap(submap->id) ? source_submaps : target_submaps;
+    remaining.push_back(submap);
   }
 
   if (target_submaps.empty() || source_submaps.empty()) {
@@ -643,29 +463,15 @@ void InteractiveViewer::begin_session_merge() {
   }
 
   pending_merge_options = std::make_unique<SessionMergeOptions>();
-  pending_merge_options->prune_ranges = union_submap_ranges(normalized_target_prune_ranges, normalized_source_prune_ranges);
-
-  show_submap_pruning_window = false;
-  prune_selection_mode = false;
+  pending_merge_options->prune_ranges = inspector->prune_ranges();
+  inspector->pruning_open = false;
   session_merge_in_progress = true;
   logger->info("aligning sessions with {} target and {} source submaps", target_submaps.size(), source_submaps.size());
   manual_loop_close_modal->set_submaps(target_submaps, source_submaps);
 }
 
 void InteractiveViewer::reset_graph_edit_ui() {
-  requested_target_prune_ranges.clear();
-  normalized_target_prune_ranges.clear();
-  requested_source_prune_ranges.clear();
-  normalized_source_prune_ranges.clear();
-  prune_range_start = -1;
-  prune_range_end = -1;
-  prune_start_input = 0;
-  prune_end_input = 0;
-  show_submap_pruning_window = false;
-  prune_selection_mode = false;
-  hide_selected_submaps = false;
-  prune_source_session = false;
-  show_other_session = false;
+  inspector->reset_pruning();
   session_merge_in_progress = false;
   pending_merge_options.reset();
   orphaned_submap_mask.clear();
@@ -673,44 +479,25 @@ void InteractiveViewer::reset_graph_edit_ui() {
   candidate_diagnostic.clear();
 }
 
-/**
- * @brief Click callback
- */
-void InteractiveViewer::on_click() {
-  ImGuiIO& io = ImGui::GetIO();
-  if (io.WantCaptureMouse) {
-    return;
-  }
-
-  const auto mouse_pos = ImGui::GetMousePos();
-  if (!ImGui::IsMouseClicked(1)) {
-    return;
-  }
-
-  auto viewer = guik::LightViewer::instance();
-  right_clicked_info = viewer->pick_info(Eigen::Vector2i(mouse_pos.x, mouse_pos.y));
-  const float depth = viewer->pick_depth(Eigen::Vector2i(mouse_pos.x, mouse_pos.y));
-  right_clicked_pos = viewer->unproject(Eigen::Vector2i(mouse_pos.x, mouse_pos.y), depth);
-}
-
-/**
- * @brief Context menu
- */
 void InteractiveViewer::context_menu() {
-  if (ImGui::BeginPopupContextVoid("context menu")) {
+  if (inspector->popup_requested) {
+    ImGui::OpenPopup("context menu");
+    inspector->popup_requested = false;
+  }
+  if (ImGui::BeginPopup("context menu")) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
     const PickType type = static_cast<PickType>(right_clicked_info[0]);
 
     if (type == PickType::FRAME) {
       const int frame_id = right_clicked_info[3];
-      ImGui::TextUnformatted(("Submap ID : " + std::to_string(frame_id)).c_str());
-      if (prune_selection_mode) {
-        const bool valid_endpoint = is_prune_endpoint(frame_id);
-        if (ImGui::MenuItem("Set prune range start", nullptr, false, valid_endpoint)) {
-          set_prune_endpoint(frame_id, true);
-        }
-        if (ImGui::MenuItem("Set prune range end", nullptr, false, valid_endpoint)) {
-          set_prune_endpoint(frame_id, false);
-        }
+      if (!inspector->selectable(frame_id)) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+      }
+      ImGui::Text("Submap #%d", frame_id);
+      if (inspector->pruning_open) {
+        inspector->pruning_menu(frame_id);
       } else {
         const bool accepts_graph_factors = current_graph_edit_state.load() != GraphEditState::SESSION_MERGE_PENDING && !needs_session_merge.load();
         const bool active = accepts_graph_factors && !is_unavailable_submap(frame_id);
@@ -745,8 +532,6 @@ void InteractiveViewer::run_modals() {
   if (alignment_cancelled && session_merge_in_progress) {
     pending_merge_options.reset();
     session_merge_in_progress = false;
-    show_submap_pruning_window = false;
-    prune_selection_mode = false;
     logger->info("session merge alignment cancelled");
   }
 
@@ -773,6 +558,7 @@ void InteractiveViewer::run_modals() {
  * @brief Update viewer
  */
 void InteractiveViewer::update_viewer() {
+  scene_dirty = false;
   auto viewer = guik::LightViewer::instance();
 
   Eigen::Vector2f auto_z_range(0.0f, 0.0f);
@@ -780,59 +566,30 @@ void InteractiveViewer::update_viewer() {
     const auto& submap = submaps[i];
     if (is_unavailable_submap(submap->id)) {
       viewer->remove_drawable("submap_" + std::to_string(submap->id));
-      viewer->remove_drawable("coord_" + std::to_string(submap->id));
-      viewer->remove_drawable("sphere_" + std::to_string(submap->id));
       continue;
     }
 
     const Eigen::Affine3f submap_pose = submap_poses[i].cast<float>();
-    const Eigen::Vector4f session_color = glk::colormap_categoricalf(glk::COLORMAP::TURBO, submap->session_id, 6);
-    const bool orphaned = is_orphaned_submap(submap->id);
-    const bool selected_for_pruning = is_selected_for_pruning(submap->id);
-    const Eigen::Vector4f point_color = orphaned               ? Eigen::Vector4f(1.0f, 0.0f, 0.0f, points_alpha)
-                                        : selected_for_pruning ? Eigen::Vector4f(1.0f, 0.6f, 0.0f, points_alpha)
-                                                               : session_color;
-
     auto_z_range[0] = std::min(auto_z_range[0], submap_pose.translation().z());
     auto_z_range[1] = std::max(auto_z_range[1], submap_pose.translation().z());
 
     auto drawable = viewer->find_drawable("submap_" + std::to_string(submap->id));
     if (drawable.first) {
       drawable.first->add("model_matrix", submap_pose.matrix());
-      drawable.first->set_color(point_color).set_alpha(points_alpha);
-
-      if (orphaned || selected_for_pruning) {
-        drawable.first->set_color_mode(guik::ColorMode::FLAT_COLOR);
-      } else {
-        switch (color_mode) {
-          case 0:
-            drawable.first->set_color_mode(guik::ColorMode::RAINBOW);
-            break;
-          case 1:
-            drawable.first->set_color_mode(guik::ColorMode::VERTEX_COLOR);
-            break;
-          case 2:
-            drawable.first->set_color_mode(guik::ColorMode::FLAT_COLOR);
-            break;
-        }
-      }
     } else {
       const Eigen::Vector4i info(static_cast<int>(PickType::POINTS), 0, 0, submap->id);
-      auto cloud_buffer = std::make_shared<glk::PointCloudBuffer>(submap->frame->points, submap->frame->size());
+      auto cloud_buffer = std::make_shared<SubmapCloud>(*submap, *inspector);
 
-      if (submap->frame->has_intensities()) {
-        cloud_buffer->add_intensity(
-          glk::COLORMAP::TURBO,
-          submap->frame->intensities,
-          submap->frame->size(),
-          1.0 / *std::max_element(submap->frame->intensities, submap->frame->intensities + submap->frame->size()));
+      if (submap->frame->has_intensities() && submap->frame->size()) {
+        // Keep the scalar attribute so changing the palette never re-uploads point colors.
+        const auto* values = submap->frame->intensities;
+        const auto count = submap->frame->size();
+        const float scale = 1.0 / std::max(1.0e-9, *std::max_element(values, values + count));
+        std::vector<float> intensities(values, values + count);
+        cloud_buffer->add_colormap(intensities, scale);
       }
 
-      auto shader_setting = guik::Rainbow(submap_pose).add("info_values", info).set_color(point_color).set_alpha(points_alpha);
-      if (orphaned || selected_for_pruning) {
-        shader_setting.set_color_mode(guik::ColorMode::FLAT_COLOR);
-      }
-
+      auto shader_setting = guik::Rainbow(submap_pose).add("info_values", info);
       if (enable_partial_rendering) {
         cloud_buffer->enable_partial_rendering(partial_rendering_budget);
         shader_setting.add("dynamic_object", 0).make_transparent();
@@ -841,24 +598,10 @@ void InteractiveViewer::update_viewer() {
       viewer->update_drawable("submap_" + std::to_string(submap->id), cloud_buffer, shader_setting);
     }
 
-    const Eigen::Vector4i info(static_cast<int>(PickType::FRAME), 0, 0, submap->id);
-
-    viewer->update_drawable(
-      "coord_" + std::to_string(submap->id),
-      glk::Primitives::coordinate_system(),
-      guik::VertexColor(submap_pose * Eigen::UniformScaling<float>(coord_scale)).add("info_values", info));
-
-    viewer->update_drawable(
-      "sphere_" + std::to_string(submap->id),
-      glk::Primitives::sphere(),
-      guik::FlatColor(
-        orphaned               ? Eigen::Vector4f(1.0f, 0.0f, 1.0f, 0.8f)
-        : selected_for_pruning ? Eigen::Vector4f(1.0f, 0.6f, 0.0f, 0.7f)
-                               : Eigen::Vector4f(1.0f, 0.0f, 0.0f, 0.5f),
-        submap_pose * Eigen::UniformScaling<float>(sphere_scale))
-        .add("info_values", info)
-        .make_transparent());
+    inspector->style_cloud(i);
   }
+  inspector->sync_highlight();
+  inspector->poses_changed();
 
   viewer->shader_setting().add<Eigen::Vector2f>("z_range", z_range + auto_z_range);
 
@@ -888,7 +631,12 @@ void InteractiveViewer::update_viewer() {
     return Eigen::Vector3d(0.0, 0.0, 0.0);
   };
 
+  const auto visible_key = [this](gtsam::Key key) {
+    const gtsam::Symbol s(key);
+    return inspector->visible(s.chr() == 'x' ? s.index() : s.index() / 2);
+  };
   for (const auto& factor : global_factors) {
+    if (!visible_key(std::get<1>(factor)) || !visible_key(std::get<2>(factor))) continue;
     FactorType type = std::get<0>(factor);
     factor_lines.push_back(get_position(std::get<1>(factor)).cast<float>());
     factor_lines.push_back(get_position(std::get<2>(factor)).cast<float>());
@@ -910,47 +658,33 @@ void InteractiveViewer::update_viewer() {
     factor_colors.push_back(color);
   }
 
-  viewer->update_drawable("factors", std::make_shared<glk::ThinLines>(factor_lines, factor_colors), guik::VertexColor().set_alpha(factors_alpha));
+  viewer->update_drawable("factors", std::make_shared<glk::ThinLines>(factor_lines, factor_colors), guik::VertexColor().set_alpha(factors_alpha).add("info_values", Eigen::Vector4i(-1, -1, -1, -1)));
 
   viewer->remove_drawable(std::regex("traj.*"));
   std::vector<Eigen::Vector3f> traj;
-  int trajectory_segment = 0;
-  int previous_submap_id = -1;
-  int previous_session_id = -1;
-  const auto draw_trajectory_segment = [&] {
-    if (traj.empty()) {
-      return;
-    }
-    auto traj_line = std::make_shared<glk::ThinLines>(traj, true);
-    traj_line->set_line_width(2.0f);
-    viewer->update_drawable("traj_" + std::to_string(trajectory_segment++), traj_line, guik::FlatGreen());
+  int first = -1;
+  const auto draw_segment = [&] {
+    if (traj.empty()) return;
+    auto line = std::make_shared<glk::ThinLines>(traj, true);
+    line->set_line_width(2.0f);
+    const Eigen::Vector4f color = color_mode == 2 ? inspector->color(first) : Eigen::Vector4f(0, 1, 0, 1);
+    viewer->update_drawable("traj_" + std::to_string(first), line, guik::FlatColor(color).add("info_values", Eigen::Vector4i(-1, -1, -1, -1)));
     traj.clear();
   };
-
   for (int i = 0; i < submaps.size(); i++) {
-    const auto& submap = submaps[i];
-    if (is_unavailable_submap(submap->id)) {
-      draw_trajectory_segment();
-      previous_submap_id = -1;
-      previous_session_id = -1;
+    if (!inspector->visible(i)) {
+      draw_segment();
       continue;
     }
-
-    if (previous_submap_id >= 0 && (submap->session_id != previous_session_id || submap->id != previous_submap_id + 1)) {
-      draw_trajectory_segment();
-    }
-
-    const Eigen::Isometry3d T_world_endpoint_L = submap_poses[i] * submap->T_origin_endpoint_L;
-    const Eigen::Isometry3d T_odom_imu0 = submap->frames.front()->T_world_imu;
+    if (!traj.empty() && inspector->session(first) != inspector->session(i)) draw_segment();
+    if (traj.empty()) first = i;
+    const auto& submap = submaps[i];
+    const Eigen::Isometry3d world_odom = submap_poses[i] * submap->T_origin_endpoint_L * submap->frames.front()->T_world_imu.inverse();
     for (const auto& frame : submap->frames) {
-      const Eigen::Isometry3d T_world_imu = T_world_endpoint_L * T_odom_imu0.inverse() * frame->T_world_imu;
-      traj.emplace_back(T_world_imu.translation().cast<float>());
+      traj.emplace_back((world_odom * frame->T_world_imu.translation()).cast<float>());
     }
-
-    previous_submap_id = submap->id;
-    previous_session_id = submap->session_id;
   }
-  draw_trajectory_segment();
+  draw_segment();
 }
 
 void InteractiveViewer::odometry_on_new_frame(const EstimationFrame::ConstPtr& new_frame) {
@@ -978,7 +712,8 @@ void InteractiveViewer::globalmap_on_insert_submap(const SubMap::ConstPtr& subma
 
     submap_poses.push_back(*pose);
     submaps.push_back(submap);
-    update_viewer();
+    // Offline loads end with a full graph notification, even for a pending merge.
+    if (!inspector->offline) scene_dirty = true;
   });
 }
 
@@ -993,7 +728,7 @@ void InteractiveViewer::globalmap_on_update_submaps(const std::vector<SubMap::Pt
     for (int i = 0; i < std::min(submaps.size(), poses.size()); i++) {
       submap_poses[i] = poses[i];
     }
-    update_viewer();
+    scene_dirty = true;
   });
 }
 
@@ -1019,12 +754,13 @@ void InteractiveViewer::globalmap_on_graph_edit_state_changed(GraphEditState sta
 
   invoke([this, state, previous, pruned_mask] {
     unavailable_submap_mask = pruned_mask;
+    inspector->map_changed();
     if (state == GraphEditState::IDLE && previous != GraphEditState::IDLE) {
       reset_graph_edit_ui();
     } else if (state == GraphEditState::SESSION_MERGE_PENDING || state == GraphEditState::CANDIDATE_EDITING) {
       session_merge_in_progress = false;
     }
-    update_viewer();
+    scene_dirty = true;
   });
 }
 
@@ -1056,7 +792,7 @@ void InteractiveViewer::globalmap_on_candidate_graph_updated(const CandidateGrap
     global_factors = factors;
     candidate_orphaned_subgraph_count = orphaned_subgraph_count;
     candidate_diagnostic = diagnostic;
-    update_viewer();
+    scene_dirty = true;
   });
 }
 
@@ -1084,6 +820,8 @@ void InteractiveViewer::clear() {
   std::lock_guard<std::mutex> lock(invoke_queue_mutex);
   invoke_queue.clear();
 
+  inspector->reset();
+  scene_dirty = false;
   submaps.clear();
   submap_poses.clear();
   global_factors.clear();
