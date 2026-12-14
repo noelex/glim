@@ -61,6 +61,7 @@ private:
 
   bool request_to_open;
   bool cancelled;
+  double center_marker_until = 0.0;
   std::unique_ptr<guik::GLCanvas> canvas;
   std::unique_ptr<guik::ProgressModal> progress_modal;
   std::unique_ptr<guik::ModelControl> model_control;

@@ -1,5 +1,7 @@
 #include <glim/viewer/interactive/manual_loop_close_modal.hpp>
 
+#include <algorithm>
+
 #include <gtsam/base/Matrix.h>
 #include <spdlog/spdlog.h>
 
@@ -28,12 +30,30 @@
 #include <guik/model_control.hpp>
 #include <guik/progress_modal.hpp>
 #include <guik/viewer/light_viewer.hpp>
+#include <ImGuizmo.h>
 
 #ifdef GTSAM_USE_TBB
 #include <tbb/task_arena.h>
 #endif
 
 namespace glim {
+
+namespace {
+constexpr ImGuiMouseButton camera_buttons[] = {ImGuiMouseButton_Left, ImGuiMouseButton_Right, ImGuiMouseButton_Middle};
+
+void draw_center_marker(const ImVec2& center, double remaining) {
+  if (remaining <= 0.0) return;
+
+  const float alpha = std::min(1.0, remaining / 0.35);
+  auto* draw = ImGui::GetWindowDrawList();
+  const auto cross = [&](ImU32 color, float width) {
+    draw->AddLine({center.x - 8, center.y}, {center.x + 8, center.y}, color, width);
+    draw->AddLine({center.x, center.y - 8}, {center.x, center.y + 8}, color, width);
+  };
+  cross(IM_COL32(0, 0, 0, int(180 * alpha)), 3.0f);
+  cross(IM_COL32(255, 255, 255, int(235 * alpha)), 1.0f);
+}
+}  // namespace
 
 ManualLoopCloseModal::ManualLoopCloseModal(const std::shared_ptr<spdlog::logger>& logger, int num_threads)
 : num_threads(num_threads),
@@ -227,6 +247,12 @@ gtsam::NonlinearFactor::shared_ptr ManualLoopCloseModal::run() {
 
   // Manual loop close modal
   if (ImGui::BeginPopupModal("manual loop close", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const bool opening = ImGui::IsWindowAppearing();
+    if (opening) {
+      canvas->camera_control->reset_center();
+      center_marker_until = 0.0;
+    }
+
     // Draw canvas
     ImGui::BeginChild(
       "canvas",
@@ -234,8 +260,24 @@ gtsam::NonlinearFactor::shared_ptr ManualLoopCloseModal::run() {
       false,
       ImGuiWindowFlags_ChildWindow | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings |
         ImGuiWindowFlags_NoNavFocus);
-    if (ImGui::IsWindowFocused() && !model_control->is_guizmo_using()) {
+    // ImGui can keep the child focused after the OS has cleared all mouse events,
+    // including the release. Never feed its invalid cursor to a live manipulation.
+    const bool valid_mouse = !ImGui::GetIO().AppFocusLost && ImGui::IsMousePosValid();
+    if (!valid_mouse && model_control->is_guizmo_using()) {
+      ImGuizmo::Enable(false);  // Cancel the drag without applying a final delta.
+      ImGuizmo::Enable(true);
+    }
+    if (!opening && valid_mouse && !model_control->is_guizmo_using() && (ImGui::IsWindowHovered() || ImGui::IsWindowFocused())) {
       canvas->mouse_control();
+      for (const auto button : camera_buttons) {
+        if (ImGui::IsMouseDragging(button)) center_marker_until = ImGui::GetTime() + 0.45;
+      }
+    } else {
+      // The gizmo can claim a press after mouse_control() and consume its release.
+      // Cancel the camera gesture whenever the canvas loses input.
+      for (const auto button : camera_buttons) {
+        canvas->camera_control->mouse(Eigen::Vector2f::Zero(), button, false);
+      }
     }
     draw_canvas();
     ImGui::Image(reinterpret_cast<void*>(canvas->frame_buffer->color().id()), ImVec2(512, 512), ImVec2(0, 1), ImVec2(1, 0));
@@ -243,14 +285,23 @@ gtsam::NonlinearFactor::shared_ptr ManualLoopCloseModal::run() {
     ImVec2 canvas_rect_min = ImGui::GetItemRectMin();
     ImVec2 canvas_rect_max = ImGui::GetItemRectMax();
 
-    model_control->draw_gizmo(
-      canvas_rect_min.x,
-      canvas_rect_min.y,
-      canvas_rect_max.x - canvas_rect_min.x,
-      canvas_rect_max.y - canvas_rect_min.y,
-      canvas->camera_control->view_matrix(),
-      canvas->projection_control->projection_matrix(),
-      true);
+    if (valid_mouse) {
+      model_control->draw_gizmo(
+        canvas_rect_min.x,
+        canvas_rect_min.y,
+        canvas_rect_max.x - canvas_rect_min.x,
+        canvas_rect_max.y - canvas_rect_min.y,
+        canvas->camera_control->view_matrix(),
+        canvas->projection_control->projection_matrix(),
+        true);
+    }
+
+    if (model_control->is_guizmo_using()) {
+      center_marker_until = 0.0;
+    } else {
+      const ImVec2 center{(canvas_rect_min.x + canvas_rect_max.x) * 0.5f, (canvas_rect_min.y + canvas_rect_max.y) * 0.5f};
+      draw_center_marker(center, center_marker_until - ImGui::GetTime());
+    }
 
     ImGui::EndChild();
 
