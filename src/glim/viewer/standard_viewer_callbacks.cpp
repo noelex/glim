@@ -1,9 +1,11 @@
 #include <glim/viewer/standard_viewer.hpp>
 #include "mapping_capacity.hpp"
+#include "mapping_status.hpp"
 
 #include <spdlog/spdlog.h>
 
 #include <gtsam/inference/Symbol.h>
+#include <gtsam/navigation/AttitudeFactor.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam_points/config.hpp>
 #include <gtsam_points/types/point_cloud_cpu.hpp>
@@ -38,6 +40,14 @@
 #include <glim/viewer/standard_viewer_mem.hpp>
 
 namespace glim {
+
+bool MappingStatus::has_gravity_reference(const gtsam::NonlinearFactorGraph& graph) {
+  return std::any_of(graph.begin(), graph.end(), [](const auto& factor) {
+    const auto* attitude = dynamic_cast<const gtsam::Pose3AttitudeFactor*>(factor.get());
+    return attitude && gtsam::Symbol(attitude->key()).chr() == 'x' &&
+           attitude->nRef().unitVector().isApprox(-Eigen::Vector3d::UnitZ());
+  });
+}
 
 void StandardViewer::set_callbacks() {
   using std::placeholders::_1;
@@ -502,7 +512,11 @@ void StandardViewer::set_callbacks() {
     const std::shared_ptr<Eigen::Isometry3d> T_world_origin(new Eigen::Isometry3d(submap->T_world_origin));
 
     const double stamp_endpoint_R = submap->odom_frames.back()->stamp;
-    invoke([this, submap, T_world_origin, stamp_endpoint_R] {
+    const auto observation = gravity::observation(*submap);
+    invoke([this, submap, T_world_origin, stamp_endpoint_R, observation] {
+      auto& stats = status->history.stats[submap->id];
+      stats.observation = observation;
+      stats.pose = *T_world_origin;
       const Eigen::Isometry3d T_world_endpoint_R = (*T_world_origin) * submap->T_origin_endpoint_R;
       trajectory->update_anchor(stamp_endpoint_R, T_world_endpoint_R);
 
@@ -547,6 +561,15 @@ void StandardViewer::set_callbacks() {
   GlobalMappingCallbacks::on_update_submaps.add([this](const std::vector<SubMap::Ptr>& submaps) {
     const SubMap::ConstPtr latest_submap = submaps.back();
 
+    // Recompute the visible history even for an optimization with no new submaps.
+    MappingHistory::MapDirections map_directions;
+    if (map_gravity_anchored) {
+      const size_t count = std::min(submaps.size(), MappingHistory::gravity_window);
+      for (size_t i = submaps.size() - count; i < submaps.size(); ++i) {
+        if (auto down = gravity::map_down_in_odometry(*submaps[i])) map_directions.emplace(submaps[i]->id, *down);
+      }
+    }
+
     std::vector<int> submap_ids(submaps.size());
     std::vector<Eigen::Isometry3f> submap_poses(submaps.size());
     for (int i = 0; i < submaps.size(); i++) {
@@ -563,8 +586,9 @@ void StandardViewer::set_callbacks() {
       submap_memstats_count = submaps.size();
     }
 
-    invoke([this, latest_submap, submap_ids, submap_poses, mem_stats] {
+    invoke([this, latest_submap, submap_ids, submap_poses, mem_stats, map_directions = std::move(map_directions)]() mutable {
       auto viewer = guik::LightViewer::instance();
+      status->history.update_map(submap_ids, std::move(map_directions));
 
       submap_memstats.insert(submap_memstats.end(), mem_stats.begin(), mem_stats.end());
 
@@ -577,6 +601,7 @@ void StandardViewer::set_callbacks() {
 
       for (int i = 0; i < submap_ids.size(); i++) {
         submap_positions[i] = submap_poses[i].translation();
+        status->history.stats[submap_ids[i]].pose = submap_poses[i].cast<double>();
 
         auto_z_range[0] = std::min<float>(auto_z_range[0], submap_poses[i].translation().z());
         auto_z_range[1] = std::max<float>(auto_z_range[1], submap_poses[i].translation().z());
@@ -631,6 +656,7 @@ void StandardViewer::set_callbacks() {
 
   // Smoother update result callback
   GlobalMappingCallbacks::on_smoother_update_result.add([this](gtsam_points::ISAM2Ext& isam2, const gtsam_points::ISAM2ResultExt& result) {
+    map_gravity_anchored = MappingStatus::has_gravity_reference(isam2.getFactorsUnsafe());
     logger->debug("--- iSAM2 update ({} values / {} factors) ---", result.num_values, result.num_factors);
     logger->debug(result.to_string());
 

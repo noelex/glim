@@ -1,5 +1,6 @@
 #include <glim/viewer/standard_viewer.hpp>
 #include "mapping_capacity.hpp"
+#include "mapping_status.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -100,6 +101,7 @@ StandardViewer::StandardViewer() : logger(create_module_logger("viewer")) {
   enable_partial_rendering = config.param("standard_viewer", "enable_partial_rendering", false);
   partial_rendering_budget = config.param("standard_viewer", "partial_rendering_budget", 1024);
 
+  status = std::make_unique<MappingStatus>(*this);
   set_callbacks();
   thread = std::thread([this] { viewer_loop(); });
 
@@ -123,11 +125,14 @@ bool StandardViewer::ok() const {
   return !request_to_terminate;
 }
 
+void StandardViewer::set_playback(const Playback& playback) {
+  invoke([this, playback] { status->playback = playback; });
+}
+
 void StandardViewer::set_mapping_state(State state, const std::string& reason, const std::string& error) {
   invoke([this, state, reason, error] {
-    if (state != State::Mapping && state != State::Replay) {
-      capacity.reset();
-    } else if (mapping_state != state) {
+    if (state == State::Replay) status->replay = true;
+    if ((state == State::Mapping || state == State::Replay) && !capacity) {
       capacity = std::make_unique<MappingCapacity>(MappingCapacity::from_config());
       next_memory_sample = 0.0;
     }

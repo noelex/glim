@@ -1,4 +1,5 @@
 #include "submap_inspector.hpp"
+#include "gravity_overlay.hpp"
 
 #include <cstdio>
 #include <glim/viewer/interactive_viewer.hpp>
@@ -231,6 +232,8 @@ void SubmapInspector::poses_changed() {
 
 void SubmapInspector::controls() {
   if (!offline || v.submaps.empty()) return;
+  ImGui::Checkbox("Gravity", &show_gravity);
+  if (show_gravity) gravity::legend();
   if (maps[1].end > maps[1].first) {
     int map = active_map;
     if (ImGui::Combo("Map", &map, "Current map\0Incoming map\0")) switch_map(map);
@@ -538,6 +541,17 @@ void SubmapInspector::draw() {
     const int target = current().target(space && isolated ? highlighted : hover);
     const int id = selectable(target) ? target : -1;
     update_highlight(id, space && id >= 0);
+  }
+  if (show_gravity) {
+    gravity::Overlay overlay(projection);
+    for (int id = 0; id < v.submaps.size(); ++id) {
+      if (!show_drawable(id)) continue;
+      if (auto sample = gravity::observation(*v.submaps[id])) {
+        overlay.add(id, *sample, v.submap_poses[id], id == m.selected || id == hover_id || id == timeline_hover);
+      }
+    }
+    const int arrow = overlay.draw();
+    if (arrow >= 0 && hover_id < 0 && timeline_hover < 0) tooltip(arrow, false);
   }
   draw_markers(projection);
 }

@@ -1,4 +1,5 @@
 #include "submap_inspector.hpp"
+#include "gravity_overlay.hpp"
 
 #include <charconv>
 #include <cstdio>
@@ -40,6 +41,8 @@ void SubmapInspector::tooltip(int id, bool show_candidates) const {
       ImGui::Text("Session %d   %zu frame%s", rec + 1, frames.size(), frames.size() == 1 ? "" : "s");
       ImGui::Text("%s - %s  (%.1f s)", elapsed(t0 - start).c_str(), elapsed(t1 - start).c_str(), t1 - t0);
       if (!selectable(id)) ImGui::TextDisabled("Hidden");
+      if (auto sample = gravity::observation(*v.submaps[id])) gravity::details(*sample, v.submap_poses[id].linear());
+      else ImGui::TextDisabled("Gravity unavailable");
     }
   }
   ImGui::EndTooltip();

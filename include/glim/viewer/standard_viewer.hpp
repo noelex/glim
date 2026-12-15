@@ -28,6 +28,7 @@ namespace glim {
 
 class TrajectoryManager;
 class MappingCapacity;
+class MappingStatus;
 struct EstimationFrame;
 
 struct SubMapMemoryStats;
@@ -43,6 +44,7 @@ public:
   virtual bool ok() const override;
   void set_mapping_state(State state, const std::string& reason, const std::string& save_error) override;
 
+  void set_playback(const Playback& playback) override;
   void invoke(const std::function<void()>& task);
 
 private:
@@ -54,6 +56,7 @@ private:
   bool drawable_filter(const std::string& name);
   void drawable_selection();
   void mapping_status_ui();
+  void sample_memory();
   void mapping_capacity_ui();
   void update_stop_marker();
 
@@ -65,6 +68,8 @@ private:
 
   // Accessed only on the viewer thread.
   std::optional<State> mapping_state;
+  friend class MappingStatus;
+  std::unique_ptr<MappingStatus> status;
   std::unique_ptr<MappingCapacity> capacity;
   double next_memory_sample = 0.0;
   std::string gpu_memory_usage;
@@ -139,6 +144,9 @@ private:
   std::vector<Eigen::Isometry3f> submap_keyframes;
 
   std::vector<std::pair<int, int>> global_between_factors;
+
+  // Used only by the global mapping worker while preparing viewer snapshots.
+  bool map_gravity_anchored = false;
 
   std::mutex invoke_queue_mutex;
   std::vector<std::function<void()>> invoke_queue;

@@ -1,5 +1,6 @@
 #include <glim/viewer/standard_viewer.hpp>
 #include "mapping_capacity.hpp"
+#include "mapping_status.hpp"
 
 #include <fmt/format.h>
 #include <spdlog/spdlog.h>
@@ -69,15 +70,7 @@ bool StandardViewer::drawable_filter(const std::string& name) {
 void StandardViewer::mapping_status_ui() {
   if (stop_reason.empty()) return;
 
-  const char* status = "Saving...";
-  switch (*mapping_state) {
-    case State::Saved: status = "Data saved"; break;
-    case State::RecordingOnly: status = "Recording saved. No map was generated."; break;
-    case State::NoData: status = "No data was recorded."; break;
-    case State::SaveFailed: status = "Save failed"; break;
-    default: break;
-  }
-
+  const char* stage = MappingStatus::title(*mapping_state);
   const auto size = ImGui::GetIO().DisplaySize;
   const float unit = ImGui::GetFontSize();
   const auto exit = [this] {
@@ -96,7 +89,7 @@ void StandardViewer::mapping_status_ui() {
                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
   ImGui::PopStyleColor();
   ImGui::AlignTextToFramePadding();
-  ImGui::Text("Mapping stopped  |  %s", status);
+  ImGui::Text("Mapping stopped  |  %s", stage);
   if (!exit_after_save) {
     if (map_endpoint) {
       ImGui::SameLine();
@@ -118,11 +111,11 @@ void StandardViewer::mapping_status_ui() {
   ImGui::SetNextWindowPos({size.x * 0.5f, size.y * 0.5f}, ImGuiCond_Appearing, {0.5f, 0.5f});
   ImGui::SetNextWindowSize({std::min(size.x - 16, 34 * unit), 0});
   if (ImGui::BeginPopupModal("Mapping stopped", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-    ImGui::TextColored({1.0f, 0.48f, 0.34f, 1.0f}, "Mapping and recording have stopped.");
+    ImGui::TextColored({1.0f, 0.48f, 0.34f, 1.0f}, "%s", status->replay ? "Replay stopped." : "Mapping and recording have stopped.");
     ImGui::Spacing();
     details();
     ImGui::Separator();
-    ImGui::TextWrapped("%s", status);
+    ImGui::TextWrapped("%s", stage);
     if (*mapping_state == State::Saving) ImGui::TextWrapped("You can inspect the map now. Exit will wait for saving to finish.");
     if (map_endpoint) ImGui::TextWrapped("The orange marker shows the last mapped position.");
     ImGui::Spacing();
@@ -140,12 +133,13 @@ void StandardViewer::mapping_status_ui() {
   }
 }
 
-void StandardViewer::mapping_capacity_ui() {
+void StandardViewer::sample_memory() {
 #ifdef GTSAM_POINTS_USE_CUDA
-  if (capacity->enabled() && ImGui::GetTime() >= next_memory_sample) {
+  if (capacity && capacity->enabled() && ImGui::GetTime() >= next_memory_sample) {
     size_t free = 0, total = 0;
     gtsam_points::cuda_mem_get_info(&free, &total);
-    capacity->update_memory(free, total);
+    // Keep actual GPU usage live without revising the range during shutdown or inspection.
+    if (mapping_state == State::Mapping || mapping_state == State::Replay) capacity->update_memory(free, total);
     if (total > 0 && free <= total) {
       constexpr double gib = 1024.0 * 1024 * 1024;
       const auto used = total - free;
@@ -154,6 +148,11 @@ void StandardViewer::mapping_capacity_ui() {
     next_memory_sample = ImGui::GetTime() + 1.0;
   }
 #endif
+}
+
+void StandardViewer::mapping_capacity_ui() {
+  const bool estimating = mapping_state == State::Mapping || mapping_state == State::Replay;
+  if (!gpu_memory_usage.empty()) ImGui::Text("GPU memory    %s", gpu_memory_usage.c_str());
   const auto distance_label = [](double meters) {
     return meters < 1000 ? fmt::format("{:.0f} m", meters) : fmt::format("{:.2f} km", meters / 1000);
   };
@@ -173,26 +172,33 @@ void StandardViewer::mapping_capacity_ui() {
   ImGui::PushStyleColor(ImGuiCol_PlotHistogram, color);
   ImGui::ProgressBar(1.0 - left, {-1, 0}, distance > 0 && left > 0.99 ? "<1%" : nullptr);
   ImGui::PopStyleColor();
-  if (ImGui::IsItemHovered()) ImGui::SetTooltip("Estimated from GPU memory and keyframe spacing.\nTime uses recent speed and excludes stops.");
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip("%s", estimating ? "Estimated from GPU memory and keyframe spacing.\nTime uses recent speed and excludes stops."
+                                      : "Capacity estimate at stop. GPU memory shows current usage.");
+  }
   ImGui::Text("Remaining  ~%s", distance_label(*remaining).c_str());
   if (const auto seconds = capacity->remaining_seconds()) {
     ImGui::SameLine();
     if (*seconds < 60) ImGui::TextUnformatted("|  <1 min");
     else ImGui::Text("|  ~%.0f min", *seconds / 60);
   }
+  if (!estimating) return;
   if (left <= 0.05) {
-    ImGui::TextColored(color, "Low GPU memory (%s)", gpu_memory_usage.c_str());
+    ImGui::TextColored(color, "Low GPU memory");
     return;
   }
-  if (mapping_state == State::Replay) return;
+  if (mapping_state != State::Mapping) return;
   if (left <= 0.15) ImGui::TextColored(color, "Finish this loop and save soon.");
   else if (left <= 0.30) ImGui::TextColored(color, "Plan to finish this session.");
 }
 
 void StandardViewer::drawable_selection() {
   auto viewer = guik::LightViewer::instance();
+  // Sampling must continue when the status window is collapsed or clipped.
+  sample_memory();
   mapping_status_ui();
-  const bool mapping = mapping_state == State::Mapping || mapping_state == State::Replay;
+  if (mapping_state) status->draw(*mapping_state, show_submaps);
+  const bool mapping = mapping_state == State::Mapping || mapping_state == State::Replay || mapping_state == State::Ready;
   const bool read_only = mapping_state && *mapping_state != State::Waiting && !mapping;
 
   ImGui::SetWindowPos("images", {1800, 60}, ImGuiCond_FirstUseEver);
@@ -202,14 +208,6 @@ void StandardViewer::drawable_selection() {
   ImGui::Begin("selection", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
   ImGui::PopStyleColor();
 
-  if (mapping_state == State::Waiting) ImGui::TextUnformatted("Waiting for stable sensor data...");
-  if (mapping) {
-    const char* title = mapping_state == State::Replay ? "Replay  |  Mapping capacity" : "Mapping";
-    ImGui::TextColored({0.36f, 0.95f, 0.55f, 1.0f}, "%s", title);
-    mapping_capacity_ui();
-    ImGui::Separator();
-  }
-  if (mapping_state == State::Saving && stop_reason.empty()) ImGui::TextUnformatted("Saving...");
   ImGui::BeginDisabled(!stop_reason.empty());
   if (ImGui::Checkbox("track", &track)) {
     if (track) {

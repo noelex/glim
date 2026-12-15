@@ -166,11 +166,13 @@ endforeach()
 if(BUILD_WITH_VIEWER)
   # Standard viewer
   add_library(standard_viewer SHARED
+    src/glim/viewer/gravity_overlay.cpp
     src/glim/viewer/mapping_capacity.cpp
     src/glim/viewer/standard_viewer.cpp
     src/glim/viewer/standard_viewer_ui.cpp
     src/glim/viewer/standard_viewer_callbacks.cpp
     src/glim/viewer/standard_viewer_mem.cpp
+    src/glim/viewer/mapping_status.cpp
   )
   target_link_libraries(standard_viewer
     glim
@@ -178,6 +180,7 @@ if(BUILD_WITH_VIEWER)
 
   # Interactive viewer
   add_library(interactive_viewer SHARED
+    src/glim/viewer/gravity_overlay.cpp
     src/glim/viewer/interactive_viewer.cpp
     src/glim/viewer/submap_inspector.cpp
     src/glim/viewer/submap_timeline.cpp
@@ -286,6 +289,9 @@ if(DEFINED ENV{ROS_VERSION})
       ament_add_gtest(mapping_capacity_test test/mapping_capacity_test.cpp src/glim/viewer/mapping_capacity.cpp)
       target_include_directories(mapping_capacity_test PRIVATE src/glim/viewer)
       target_link_libraries(mapping_capacity_test Eigen3::Eigen)
+      ament_add_gtest(mapping_status_test test/mapping_status_test.cpp)
+      target_include_directories(mapping_status_test PRIVATE src/glim/viewer)
+      target_link_libraries(mapping_status_test standard_viewer glim)
       ament_add_gtest(submap_navigation_test test/submap_navigation_test.cpp)
       target_include_directories(submap_navigation_test PRIVATE src/glim/viewer)
       target_link_libraries(submap_navigation_test glim)

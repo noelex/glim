@@ -69,6 +69,7 @@ private:
   int active_map = 0;
   bool show_other = false;
   bool follow = false;
+  bool show_gravity = false;
   std::array<inspector::Timeline, 2> maps;
   std::array<inspector::PruningState, 2> pruning;
   bool hide_selected_submaps = false;
