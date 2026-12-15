@@ -1187,12 +1187,15 @@ gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2_impl(
 }
 
 bool GlobalMapping::save(const std::string& path) {
+  if (edit_state == GraphEditState::IDLE) optimize();
+  return save_snapshot(path);
+}
+
+bool GlobalMapping::save_snapshot(const std::string& path) {
   if (edit_state != GraphEditState::IDLE) {
     logger->error("cannot save while graph editing is in progress");
     return false;
   }
-
-  optimize();
 
   boost::filesystem::create_directories(path);
 

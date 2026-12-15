@@ -100,6 +100,10 @@ public:
    */
   virtual gtsam_points::PointCloud::Ptr export_points() { return nullptr; }
 
+  /// Persist the already optimized poses after interactive replay inspection.
+  /// Backends without a separate optimization pass keep their usual writer.
+  virtual bool save_snapshot(const std::string& path) { return save(path); }
+
   /**
    * @brief Load a global mapping module from a shared library
    * @param so_name  Shared library name

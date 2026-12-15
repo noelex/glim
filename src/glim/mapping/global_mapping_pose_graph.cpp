@@ -197,7 +197,10 @@ void GlobalMappingPoseGraph::optimize() {
 
 bool GlobalMappingPoseGraph::save(const std::string& path) {
   optimize();
+  return save_snapshot(path);
+}
 
+bool GlobalMappingPoseGraph::save_snapshot(const std::string& path) {
   const bool external_artifact_writer = static_cast<bool>(Callbacks::save_map_artifacts);
   if (external_artifact_writer) {
     std::vector<ExportSubMap> snapshot;

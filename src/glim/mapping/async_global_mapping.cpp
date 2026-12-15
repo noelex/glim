@@ -80,10 +80,22 @@ void AsyncGlobalMapping::join() {
   if (thread.joinable()) {
     thread.join();
   }
+}
 
-  // for (int i = 0; i < 64; i++) {
-  //   global_mapping->optimize();
-  // }
+void AsyncGlobalMapping::process_pending_requests() {
+  std::lock_guard<std::mutex> lock(global_mapping_mutex);
+  apply_graph_requests();
+}
+
+void AsyncGlobalMapping::prepare_for_inspection() {
+  std::lock_guard<std::mutex> lock(global_mapping_mutex);
+  apply_graph_requests();
+  global_mapping->optimize();
+}
+
+bool AsyncGlobalMapping::save_snapshot(const std::string& path) {
+  std::lock_guard<std::mutex> lock(global_mapping_mutex);
+  return global_mapping->save_snapshot(path);
 }
 
 int AsyncGlobalMapping::workload() const {

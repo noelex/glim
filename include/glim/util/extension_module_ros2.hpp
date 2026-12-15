@@ -79,4 +79,12 @@ public:
   virtual std::vector<GenericTopicSubscription::Ptr> create_subscriptions() { return {}; }
 };
 
+// Writers that only consume the input stream can finish before replay
+// inspection. Other extensions may still depend on the final graph at exit.
+class FrameWriter : public ExtensionModuleROS2 {
+public:
+  virtual void finish_input() = 0;
+  void at_exit(const std::string&) override { finish_input(); }
+};
+
 }  // namespace glim

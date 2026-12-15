@@ -98,6 +98,7 @@ public:
   virtual void optimize() override;
 
   virtual bool save(const std::string& path) override;
+  bool save_snapshot(const std::string& path) override;
   virtual gtsam_points::PointCloud::Ptr export_points() override;
 
 private:

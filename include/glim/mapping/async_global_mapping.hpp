@@ -60,6 +60,13 @@ public:
    */
   void join();
 
+  // After join(), the replay thread can still service manual edits without
+  // restarting periodic optimization.
+  bool has_pending_requests() const { return !graph_requests.empty(); }
+  void process_pending_requests();
+  void prepare_for_inspection();
+  bool save_snapshot(const std::string& path);
+
   /**
    * @brief Number of data in the input queue (for load control)
    * @return Input queue size
