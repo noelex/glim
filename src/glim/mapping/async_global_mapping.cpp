@@ -123,6 +123,22 @@ void AsyncGlobalMapping::set_continuous_optimization(bool enabled) {
   optimization.store({enabled ? Phase::INCREMENTAL : Phase::STOPPED});
 }
 
+std::future<GraphConnectivity> AsyncGlobalMapping::preview_pruning(const std::vector<SubmapRange>& ranges) {
+  auto task = std::make_shared<std::packaged_task<GraphConnectivity(GlobalMappingBase&)>>([ranges](GlobalMappingBase& map) {
+    return dynamic_cast<GlobalMapping&>(map).preview_pruning(ranges);
+  });
+  auto result = task->get_future();
+  graph_requests.push_back([task](GlobalMappingBase& map) { (*task)(map); });
+  return result;
+}
+
+void AsyncGlobalMapping::prune_submaps(const std::vector<SubmapRange>& ranges) {
+  set_continuous_optimization(false);
+  std::lock_guard<std::mutex> lock(global_mapping_mutex);
+  apply_graph_requests();
+  dynamic_cast<GlobalMapping&>(*global_mapping).prune_submaps(ranges);
+}
+
 bool AsyncGlobalMapping::load_additional_map(const std::string& path) {
   set_continuous_optimization(false);
   std::lock_guard<std::mutex> lock(global_mapping_mutex);

@@ -83,6 +83,11 @@ public:
   /// A valid edit is kept even if full checks exhaust their budget. In that
   /// case limit_reached reports that further optimization may be useful.
   std::size_t change_registration_levels(RegistrationAction action, const RefinementProgress& progress = {}, bool* limit_reached = nullptr);
+  /// Offline only. Preview never solves or changes the active graph. Apply
+  /// rebuilds from the latest graph and throws on a rejected edit.
+  GraphConnectivity preview_pruning(const std::vector<SubmapRange>& ranges) const;
+  void prune_submaps(const std::vector<SubmapRange>& ranges);
+
   virtual GraphEditState graph_edit_state() const override;
   virtual void merge_sessions(const SessionMergeOptions& options) override;
 
@@ -115,6 +120,8 @@ private:
   bool is_pruned(int submap_id) const;
   int count_active_frames() const;
   gtsam::ISAM2Params create_isam2_params() const;
+  CandidateGraph pruning_candidate(const std::vector<SubmapRange>& ranges) const;
+  void commit_candidate(CandidateGraph& edit);
   bool try_commit_candidate();
   gtsam_points::ISAM2ResultExt update_isam2(
     const gtsam::NonlinearFactorGraph& new_factors,

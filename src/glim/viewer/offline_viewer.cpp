@@ -1,6 +1,8 @@
 #include <glim/viewer/offline_viewer.hpp>
 #include "submap_inspector.hpp"
+#include <glim/viewer/interactive/manual_loop_close_modal.hpp>
 
+#include <utility>
 #include <boost/filesystem.hpp>
 #include <gtsam_points/config.hpp>
 #include <gtsam_points/optimizers/linearization_hook.hpp>
@@ -126,6 +128,33 @@ void OfflineViewer::main_menu() {
 
     ImGui::EndMainMenuBar();
   }
+
+  if (async_global_mapping && !inspector->confirmed_pruning.empty()) {
+    const auto ranges = std::exchange(inspector->confirmed_pruning, {});
+    progress_modal->open<std::string>("prune", [this, ranges](guik::ProgressInterface& progress) {
+      progress.set_title("Apply pruning");
+      progress.set_maximum(1);
+      progress.set_text("Validating the remaining graph");
+      try {
+        async_global_mapping->prune_submaps(ranges);
+        progress.increment();
+        return std::string();
+      } catch (const std::exception& e) {
+        logger->error("Pruning failed: {}", e.what());
+        return std::string(e.what());
+      }
+    });
+  }
+  if (const auto result = progress_modal->run<std::string>("prune")) {
+    if (result->empty()) {
+      manual_loop_close_modal->clear();
+      inspector->reset_pruning();
+      scene_dirty = true;
+    } else {
+      inspector->pruning_error = *result;
+    }
+  }
+  if (async_global_mapping && !progress_modal->is_running()) inspector->update_pruning_preview(*async_global_mapping);
 
   if (pending_registration_action) {
     const auto action = *pending_registration_action;

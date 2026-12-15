@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <glim/mapping/global_mapping.hpp>
@@ -89,6 +90,10 @@ public:
     return state.running() ? state.phase : GlobalMapping::OptimizationPhase::STOPPED;
   }
   bool optimization_limit_reached() const { return optimization.load().phase == GlobalMapping::OptimizationPhase::LIMIT_REACHED; }
+
+  /// Queue a read-only preview alongside other graph edits.
+  std::future<GraphConnectivity> preview_pruning(const std::vector<SubmapRange>& ranges);
+  void prune_submaps(const std::vector<SubmapRange>& ranges);
 
   /// Load the additional session under the same lock as ongoing optimization.
   bool load_additional_map(const std::string& path);

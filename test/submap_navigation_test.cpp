@@ -180,6 +180,23 @@ TEST(SubmapPruning, RejectsBackgroundAndArchivedEndpointsAndCountsOverlapsOnce) 
   EXPECT_FALSE(state.contains(9));
 }
 
+TEST(SubmapPruning, ShortcutsRespectMapBoundariesAndSkipArchivedEndpoints) {
+  const Timeline map{10, 20};
+  const auto archived = submap_ranges_to_mask({{10, 11}, {14, 14}, {18, 19}}, map.end);
+  PruningState state;
+  state.draft.first = 15;
+  EXPECT_FALSE(state.add_shortcut({0, 12}, map, archived));
+  EXPECT_FALSE(state.add_shortcut({10, 11}, map, archived));
+  EXPECT_FALSE(state.add_shortcut({18, 19}, map, archived));
+  EXPECT_TRUE(state.add_shortcut({10, 14}, map, archived));
+  EXPECT_TRUE(state.add_shortcut({16, 19}, map, archived));
+  EXPECT_EQ(state.ranges(), (std::vector<SubmapRange>{{12, 13}, {16, 17}}));
+  EXPECT_FALSE(state.contains(15));
+  EXPECT_TRUE(state.add_shortcut({15, 15}, map, archived));
+  EXPECT_EQ(state.count(), 5);
+  EXPECT_EQ(state.draft.first, 15);
+}
+
 TEST(SubmapPruning, EditingEndDoesNotChangeStartOrPreviewWhileTyping) {
   const Timeline map{0, 100};
   PruningState state;

@@ -896,6 +896,85 @@ void GlobalMapping::merge_sessions(const SessionMergeOptions& options) {
   try_commit_candidate();
 }
 
+CandidateGraph GlobalMapping::pruning_candidate(const std::vector<SubmapRange>& ranges) const {
+  if (!params.offline || edit_state != GraphEditState::IDLE || submaps.empty() || !new_factors->empty() || !new_values->empty()) {
+    throw std::logic_error("Pruning requires an idle offline map.");
+  }
+  return build_pruning_candidate(isam2->getFactorsUnsafe(), isam2->calculateEstimate(), submaps.size(), ranges);
+}
+
+GraphConnectivity GlobalMapping::preview_pruning(const std::vector<SubmapRange>& ranges) const {
+  return pruning_candidate(ranges).connectivity;
+}
+
+void GlobalMapping::prune_submaps(const std::vector<SubmapRange>& ranges) {
+  // Never put the single-map edit in CANDIDATE_EDITING. The user can still
+  // edit the original graph and retry with the same ranges after a failure.
+  auto edit = pruning_candidate(ranges);
+  if (!edit.connectivity.all_poses_reachable()) {
+    throw std::invalid_argument(edit.diagnostic);
+  }
+
+  // As in refinement, keep the trial solver's correspondence caches separate
+  // from the live ones. Reuse the map's GPU stream pool and exact VGICP levels.
+  GraphMetadata metadata;
+  gtsam::NonlinearFactorGraph factors;
+  collect_matching_costs(edit.factors, submaps, factors, metadata, false);
+  for (auto& factor : factors) {
+    if (dynamic_cast<const gtsam_points::IntegratedGICPFactor*>(factor.get())) factor = factor->clone();
+  }
+  append_matching_costs(factors, metadata.matching_cost_factors, 0);
+  edit.factors = std::move(factors);
+  try {
+    commit_candidate(edit);
+  } catch (const gtsam::IndeterminantLinearSystemException& e) {
+    const gtsam::Symbol key(e.nearbyVariable());
+    std::string nearby = gtsam::DefaultKeyFormatter(e.nearbyVariable());
+    if (key.chr() == 'x') nearby = "submap #" + std::to_string(key.index());
+    if (key.chr() == 'e' || key.chr() == 'v' || key.chr() == 'b') nearby = "submap #" + std::to_string(key.index() / 2);
+    throw std::runtime_error("Graph is underconstrained near " + nearby + ". Adjust the ranges or add loop closures.");
+  }
+}
+
+void GlobalMapping::commit_candidate(CandidateGraph& edit) {
+  auto next_ranges = union_submap_ranges(pruned_ranges, edit.applied_prune_ranges);
+  next_ranges = union_submap_ranges(next_ranges, pending_source_pruned_ranges);
+  auto next_mask = submap_ranges_to_mask(next_ranges, submaps.size());
+
+  TrialISAM2Build trial;
+  const auto solve = [&] { trial = build_trial_isam2(edit.factors, edit.values, create_isam2_params()); };
+#ifdef GTSAM_USE_TBB
+  static_cast<tbb::task_arena*>(tbb_task_arena.get())->execute(solve);
+#else
+  solve();
+#endif
+  if (!trial.optimizer->getDelta().vector().allFinite()) {
+    throw std::runtime_error("Non-finite graph update.");
+  }
+  if (params.enable_optimization) {
+    if (params.offline) log_pose_change(*logger, false, edit.values, trial.estimate);
+    edit.values = std::move(trial.estimate);
+  } else {
+    trial.optimizer = std::make_unique<gtsam_points::ISAM2ExtDummy>(create_isam2_params());
+    trial.update_result = trial.optimizer->update(edit.factors, edit.values);
+  }
+
+  // All validation and optimizer construction must succeed before publishing
+  // either the new graph or the archived ID mask.
+  isam2 = std::move(trial.optimizer);
+  committed_submap_count = submaps.size();
+  pruned_ranges = std::move(next_ranges);
+  pruned_mask = std::move(next_mask);
+  pending_source_pruned_ranges.clear();
+  edit_state = GraphEditState::IDLE;
+  update_submaps();
+  Callbacks::on_candidate_graph_updated(edit);
+  Callbacks::on_graph_edit_state_changed(edit_state, pruned_mask);
+  Callbacks::on_smoother_update_result(*isam2, trial.update_result);
+  Callbacks::on_update_submaps(submaps);
+  logger->info("candidate graph committed, pruned {} submap(s)", count_submaps(edit.applied_prune_ranges));
+}
+
 bool GlobalMapping::try_commit_candidate() {
   if (!candidate->connectivity.all_poses_reachable()) {
     notify_candidate_graph();
@@ -904,41 +983,8 @@ bool GlobalMapping::try_commit_candidate() {
   }
 
   try {
-    TrialISAM2Build trial_build;
-#ifdef GTSAM_USE_TBB
-    auto arena = static_cast<tbb::task_arena*>(tbb_task_arena.get());
-    arena->execute([&] {
-#endif
-      trial_build = build_trial_isam2(candidate->factors, candidate->values, create_isam2_params());
-#ifdef GTSAM_USE_TBB
-    });
-#endif
-
-    auto committed_result = trial_build.update_result;
-    if (params.enable_optimization) {
-      if (params.offline) {
-        log_pose_change(*logger, false, candidate->values, trial_build.estimate);
-      }
-      isam2 = std::move(trial_build.optimizer);
-    } else {
-      auto committed = std::make_unique<gtsam_points::ISAM2ExtDummy>(create_isam2_params());
-      committed_result = committed->update(candidate->factors, candidate->values);
-      isam2 = std::move(committed);
-    }
-    committed_submap_count = submaps.size();
-    pruned_ranges = union_submap_ranges(pruned_ranges, candidate->applied_prune_ranges);
-    pruned_ranges = union_submap_ranges(pruned_ranges, pending_source_pruned_ranges);
-    pending_source_pruned_ranges.clear();
-    rebuild_pruned_mask();
-    notify_candidate_graph();
+    commit_candidate(*candidate);
     candidate.reset();
-    edit_state = GraphEditState::IDLE;
-    notify_graph_edit_state();
-
-    update_submaps();
-    Callbacks::on_smoother_update_result(*isam2, committed_result);
-    Callbacks::on_update_submaps(submaps);
-    logger->info("candidate graph committed");
     return true;
   } catch (const gtsam::IndeterminantLinearSystemException& e) {
     const auto nearby = gtsam::DefaultKeyFormatter(e.nearbyVariable());
@@ -1531,6 +1577,7 @@ void GlobalMapping::recover_graph() {
 
   const auto recovered = recover_graph(isam2->getFactorsUnsafe(), isam2->calculateEstimate(), 0);
   update_isam2(recovered.first, recovered.second);
+  if (params.offline && (!recovered.first.empty() || !recovered.second.empty())) notify_graph_edit_state();
 }
 
 // Recover the graph by adding missing values and factors

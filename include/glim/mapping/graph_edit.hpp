@@ -205,6 +205,14 @@ void append_candidate_factors(CandidateGraph& candidate, const gtsam::NonlinearF
  */
 gtsam::Values transform_session_values(const gtsam::Values& values, const gtsam::Pose3& transform);
 
+/// Filter an offline map without touching the optimizer. Disconnected candidates
+/// are useful for preview, but must never be installed by single-map pruning.
+CandidateGraph build_pruning_candidate(
+  const gtsam::NonlinearFactorGraph& factors,
+  const gtsam::Values& values,
+  int total_submaps,
+  const std::vector<SubmapRange>& ranges);
+
 /**
  * @brief Build a filtered session merge candidate without modifying the target graph
  * @param target_factors Current target graph factors

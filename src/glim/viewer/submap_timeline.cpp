@@ -137,11 +137,18 @@ void SubmapInspector::timeline() {
   };
   if (ImGui::IsItemHovered()) inspect_cell(std::clamp(int(over_id), m.first, m.end - 1));
 
+  const auto cell_color = [&](int id) {
+    if (!selectable(id)) return muted;
+    if (v.is_orphaned_submap(id)) return IM_COL32(255, 0, 0, 255);
+    if (selected_for_pruning(id)) return IM_COL32(255, 152, 0, 255);
+    return tint(color(id));
+  };
+
   // At most one fill per screen column, preserving a pruned interval even when narrower than one pixel.
   for (int x = 0; x < int(m.width); ++x) {
     const int first = std::min(m.end - 1, m.first + int(x / scale));
     const int end = std::min(m.end, m.first + int(std::ceil((x + 1) / scale)));
-    ImU32 c = selectable(first) ? tint(color(first)) : muted;
+    ImU32 c = cell_color(first);
     for (int id = first; id < end; ++id) {
       if (v.is_unavailable_submap(id)) {
         c = dark;
@@ -202,7 +209,7 @@ void SubmapInspector::timeline() {
     const float x = detail.x + m.x(id);
     const bool pruned = v.is_unavailable_submap(id);
     const bool selected = id == m.selected;
-    const ImU32 c = selected ? magenta : id == hover ? hover_color : selectable(id) ? tint(color(id)) : muted;
+    const ImU32 c = selected ? magenta : id == hover ? hover_color : cell_color(id);
     draw->AddRectFilled({x, detail.y}, {x + m.pitch - 1, detail.y + 10}, c);
     if (pruned) {
       for (float px = x; px + 3 < x + m.pitch; px += 5) draw->AddLine({px, detail.y + 10}, {px + 3, detail.y}, dark);

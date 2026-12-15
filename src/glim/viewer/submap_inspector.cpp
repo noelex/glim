@@ -118,6 +118,7 @@ void SubmapInspector::map_changed() {
   if (v.current_graph_edit_state == GraphEditState::SESSION_MERGE_PENDING) {
     while (split > 0 && v.is_source_submap(split - 1)) --split;
   }
+  active_submaps = count - std::count(v.unavailable_submap_mask.begin(), v.unavailable_submap_mask.end(), uint8_t{1});
   maps[0].end = split;
   maps[1].first = split;
   maps[1].end = count;

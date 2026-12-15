@@ -3,12 +3,15 @@
 #include "submap_navigation.hpp"
 #include "submap_pruning.hpp"
 #include <array>
+#include <future>
+#include <glim/mapping/graph_edit.hpp>
 #include <string>
 #include <Eigen/Geometry>
 #include <imgui.h>
 
 namespace glim {
 class InteractiveViewer;
+class AsyncGlobalMapping;
 
 // Owned by the viewer and accessed only on its UI thread.
 class SubmapInspector {
@@ -32,6 +35,10 @@ public:
   void pruning_controls();
   void pruning_menu(int id);
   void reset_pruning();
+  void invalidate_pruning_preview();
+  void update_pruning_preview(AsyncGlobalMapping& mapping);
+  std::vector<SubmapRange> confirmed_pruning;
+  std::string pruning_error;
   bool selected_for_pruning(int id) const;
   std::vector<SubmapRange> prune_ranges() const;
   bool pruning_open = false;
@@ -54,6 +61,7 @@ private:
   void timeline();
   void pruning_window();
   void pruning_changed();
+  void single_map_pruning_controls();
   void tooltip(int id, bool candidates) const;
   void draw_markers(const inspector::Projection& projection);
   void handle_mouse(const inspector::Projection& projection);
@@ -72,6 +80,9 @@ private:
   bool show_gravity = false;
   std::array<inspector::Timeline, 2> maps;
   std::array<inspector::PruningState, 2> pruning;
+  std::future<GraphConnectivity> pruning_preview;
+  std::size_t preview_components = 0;
+  int active_submaps = 0;
   bool hide_selected_submaps = false;
   inspector::Timeline& current() { return maps[active_map]; }
   const inspector::Timeline& current() const { return maps[active_map]; }

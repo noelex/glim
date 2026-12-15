@@ -339,6 +339,81 @@ gtsam::Values transform_session_values(const gtsam::Values& values, const gtsam:
   return transformed;
 }
 
+namespace {
+
+// Split the selection by active pose ownership. Archived IDs may occur inside
+// a range and must not be counted or reintroduced into either graph.
+struct PruningPlan {
+  gtsam::KeySet removed;
+  std::vector<int> retained_target;
+};
+
+PruningPlan filter_target(
+  CandidateGraph& candidate,
+  const gtsam::NonlinearFactorGraph& target_factors,
+  const gtsam::Values& target_values,
+  const std::vector<SubmapRange>& ranges,
+  int total_submaps,
+  int target_count,
+  const gtsam::Values* source_values = nullptr) {
+  candidate.requested_prune_ranges = normalize_submap_ranges(ranges);
+  const auto selected = submap_ranges_to_mask(candidate.requested_prune_ranges, total_submaps);
+  PruningPlan plan;
+  std::vector<int> pruned_ids;
+  bool retained_source = false;
+  for (int id = 0; id < total_submaps; ++id) {
+    const auto& values = source_values && id >= target_count ? *source_values : target_values;
+    if (!values.exists(gtsam::Symbol('x', id))) continue;
+    if (selected[id]) {
+      pruned_ids.push_back(id);
+    } else if (id < target_count) {
+      plan.retained_target.push_back(id);
+    } else {
+      retained_source = true;
+    }
+  }
+  if (plan.retained_target.empty()) {
+    throw std::invalid_argument("Current map must retain at least one active submap.");
+  }
+  if (source_values && !retained_source) {
+    throw std::invalid_argument("Incoming map must retain at least one active submap.");
+  }
+
+  candidate.applied_prune_ranges = submap_ids_to_ranges(pruned_ids);
+  plan.removed = collect_submap_state_keys(pruned_ids);
+  candidate.factors = filter_factors_by_keys(target_factors, plan.removed);
+  candidate.values = filter_values_by_keys(target_values, plan.removed);
+  return plan;
+}
+
+void refresh_connectivity(CandidateGraph& candidate) {
+  const auto anchor_key = select_pose_gauge_anchor_key(find_pose_gauge_anchors(candidate.factors));
+  candidate.connectivity = analyze_graph_connectivity(candidate.values, candidate.factors, anchor_key);
+  if (candidate.connectivity.all_poses_reachable()) {
+    candidate.diagnostic.clear();
+  } else {
+    candidate.diagnostic = "Graph has " + std::to_string(candidate.connectivity.orphaned_subgraph_count()) +
+                           " orphaned subgraph(s). Add loop closures or find overlapping submaps to connect the graph.";
+  }
+}
+
+}  // namespace
+
+CandidateGraph build_pruning_candidate(
+  const gtsam::NonlinearFactorGraph& factors,
+  const gtsam::Values& values,
+  int total_submaps,
+  const std::vector<SubmapRange>& ranges) {
+  CandidateGraph candidate;
+  const auto plan = filter_target(candidate, factors, values, ranges, total_submaps, total_submaps);
+  if (candidate.applied_prune_ranges.empty()) {
+    throw std::invalid_argument("Select at least one active submap to prune.");
+  }
+  ensure_pose_gauge_anchor(candidate.factors, candidate.values, find_pose_gauge_anchors(factors), plan.retained_target);
+  refresh_connectivity(candidate);
+  return candidate;
+}
+
 CandidateGraph build_session_merge_candidate(
   const gtsam::NonlinearFactorGraph& target_factors,
   const gtsam::Values& target_values,
@@ -360,41 +435,8 @@ CandidateGraph build_session_merge_candidate(
   const auto original_anchors = find_pose_gauge_anchors(target_factors);
 
   CandidateGraph candidate;
-  candidate.requested_prune_ranges = normalize_submap_ranges(options.prune_ranges);
-  for (const auto& range : candidate.requested_prune_ranges) {
-    if (range.last >= total_submaps) {
-      throw std::invalid_argument("prune range exceeds the pending sessions");
-    }
-  }
-
-  std::vector<int> pruned_ids;
-  for (const int id : submap_ranges_to_ids(candidate.requested_prune_ranges)) {
-    const auto key = gtsam::Symbol('x', id);
-    if ((id < source_begin && target_values.exists(key)) || (id >= source_begin && source_values.exists(key))) {
-      pruned_ids.push_back(id);
-    }
-  }
-  candidate.applied_prune_ranges = submap_ids_to_ranges(pruned_ids);
-  const auto pruned_keys = collect_submap_state_keys(pruned_ids);
-  std::vector<int> active_target_submaps;
-  for (int i = 0; i < source_begin; i++) {
-    if (target_values.exists(gtsam::Symbol('x', i)) && !std::binary_search(pruned_ids.begin(), pruned_ids.end(), i)) {
-      active_target_submaps.push_back(i);
-    }
-  }
-  if (active_target_submaps.empty()) {
-    throw std::invalid_argument("session merge candidate must retain at least one active target submap");
-  }
-  bool has_active_source_submap = false;
-  for (int i = source_begin; i < total_submaps; i++) {
-    if (source_values.exists(gtsam::Symbol('x', i)) && !std::binary_search(pruned_ids.begin(), pruned_ids.end(), i)) {
-      has_active_source_submap = true;
-      break;
-    }
-  }
-  if (!has_active_source_submap) {
-    throw std::invalid_argument("session merge candidate must retain at least one active source submap");
-  }
+  const auto plan = filter_target(candidate, target_factors, target_values, options.prune_ranges, total_submaps, source_begin, &source_values);
+  const auto& pruned_keys = plan.removed;
 
   const auto merge_factor = dynamic_cast<const gtsam::BetweenFactor<gtsam::Pose3>*>(options.merge_factor.get());
   if (!merge_factor) {
@@ -431,8 +473,6 @@ CandidateGraph build_session_merge_candidate(
   const auto filtered_source_values = filter_values_by_keys(source_values, pruned_keys);
   const auto transformed_source_values = transform_session_values(filtered_source_values, world_target_T_world_source);
 
-  candidate.factors = filter_factors_by_keys(target_factors, pruned_keys);
-  candidate.values = filter_values_by_keys(target_values, pruned_keys);
   const auto filtered_source_factors = filter_factors_by_keys(source_factors, pruned_keys);
   const auto target_sigma = gravity_sigma_near(candidate.factors, target_key, sessions);
   const auto source_sigma = gravity_sigma_near(filtered_source_factors, source_key, sessions);
@@ -446,30 +486,15 @@ CandidateGraph build_session_merge_candidate(
     candidate.factors.push_back(options.merge_factor);
   }
 
-  ensure_pose_gauge_anchor(candidate.factors, candidate.values, original_anchors, active_target_submaps);
-  const auto anchor_key = select_pose_gauge_anchor_key(find_pose_gauge_anchors(candidate.factors));
-  candidate.connectivity = analyze_graph_connectivity(candidate.values, candidate.factors, anchor_key);
-
-  if (!candidate.connectivity.all_poses_reachable()) {
-    candidate.diagnostic = "Graph has " + std::to_string(candidate.connectivity.orphaned_subgraph_count()) +
-                           " orphaned subgraph(s). Add loop closures or find overlapping submaps to connect the graph.";
-  }
-
+  ensure_pose_gauge_anchor(candidate.factors, candidate.values, original_anchors, plan.retained_target);
+  refresh_connectivity(candidate);
   return candidate;
 }
 
 void append_candidate_factors(CandidateGraph& candidate, const gtsam::NonlinearFactorGraph& factors) {
   validate_factor_keys(factors, candidate.values);
   candidate.factors.add(factors);
-
-  const auto anchor_key = select_pose_gauge_anchor_key(find_pose_gauge_anchors(candidate.factors));
-  candidate.connectivity = analyze_graph_connectivity(candidate.values, candidate.factors, anchor_key);
-  if (candidate.connectivity.all_poses_reachable()) {
-    candidate.diagnostic.clear();
-  } else {
-    candidate.diagnostic = "Graph has " + std::to_string(candidate.connectivity.orphaned_subgraph_count()) +
-                           " orphaned subgraph(s). Add loop closures or find overlapping submaps to connect the graph.";
-  }
+  refresh_connectivity(candidate);
 }
 
 TrialISAM2Build build_trial_isam2(const gtsam::NonlinearFactorGraph& factors, const gtsam::Values& values, const gtsam::ISAM2Params& params) {

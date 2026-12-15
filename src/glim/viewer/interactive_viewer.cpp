@@ -259,6 +259,7 @@ void InteractiveViewer::invoke(const std::function<void()>& task) {
  */
 void InteractiveViewer::drawable_selection() {
   if (!ImGui::Begin("Selection", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::End();
     return;
   }
 
@@ -359,6 +360,11 @@ void InteractiveViewer::drawable_selection() {
     GlobalMappingCallbacks::request_to_recover();
   }
   ImGui::EndDisabled();
+
+  if (inspector->offline && !graph_editing && !submaps.empty()) {
+    ImGui::Separator();
+    inspector->pruning_controls();
+  }
 
   if (edit_state == GraphEditState::SESSION_MERGE_PENDING && !submaps.empty()) {
     ImGui::Separator();
@@ -513,7 +519,14 @@ void InteractiveViewer::context_menu() {
     if (type == PickType::POINTS) {
       const bool accepts_graph_factors = current_graph_edit_state.load() != GraphEditState::SESSION_MERGE_PENDING && !needs_session_merge.load();
       if (ImGui::MenuItem("Bundle adjustment (Plane)", nullptr, false, accepts_graph_factors)) {
-        bundle_adjustment_modal->set_frames(submaps, submap_poses, right_clicked_pos.cast<double>());
+        std::vector<SubMap::ConstPtr> active;
+        std::vector<Eigen::Isometry3d> poses;
+        for (int i = 0; i < submaps.size(); ++i) {
+          if (is_unavailable_submap(i)) continue;
+          active.push_back(submaps[i]);
+          poses.push_back(submap_poses[i]);
+        }
+        bundle_adjustment_modal->set_frames(active, poses, right_clicked_pos.cast<double>());
       }
     }
 
@@ -736,8 +749,12 @@ void InteractiveViewer::globalmap_on_update_submaps(const std::vector<SubMap::Pt
  * @brief Smoother update callback
  */
 void InteractiveViewer::globalmap_on_smoother_update(gtsam_points::ISAM2Ext& isam2, gtsam::NonlinearFactorGraph& new_factors, gtsam::Values& new_values) {
+  if (new_factors.empty() && new_values.empty()) return;
   const auto inserted_factors = extract_display_factors(new_factors);
-  invoke([this, inserted_factors] { global_factors.insert(global_factors.end(), inserted_factors.begin(), inserted_factors.end()); });
+  invoke([this, inserted_factors] {
+    global_factors.insert(global_factors.end(), inserted_factors.begin(), inserted_factors.end());
+    inspector->invalidate_pruning_preview();
+  });
 }
 
 /**
@@ -753,6 +770,7 @@ void InteractiveViewer::globalmap_on_graph_edit_state_changed(GraphEditState sta
   needs_session_merge = state == GraphEditState::SESSION_MERGE_PENDING;
 
   invoke([this, state, previous, pruned_mask] {
+    inspector->invalidate_pruning_preview();
     unavailable_submap_mask = pruned_mask;
     inspector->map_changed();
     if (state == GraphEditState::IDLE && previous != GraphEditState::IDLE) {
@@ -782,6 +800,7 @@ void InteractiveViewer::globalmap_on_candidate_graph_updated(const CandidateGrap
   const std::size_t orphaned_subgraph_count = candidate.connectivity.orphaned_subgraph_count();
   const std::string diagnostic = candidate.diagnostic;
   invoke([this, poses, orphaned_submap_ids, factors, orphaned_subgraph_count, diagnostic] {
+    inspector->invalidate_pruning_preview();
     for (const auto& [id, pose] : poses) {
       submap_poses[id] = pose;
     }

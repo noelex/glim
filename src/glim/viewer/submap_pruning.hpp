@@ -29,6 +29,18 @@ public:
     return true;
   }
 
+  // Shortcuts operate on the active map only. Trim archived endpoints
+  // without disturbing a partially entered manual range.
+  bool add_shortcut(SubmapRange range, const Timeline& map, const std::vector<uint8_t>& unavailable) {
+    if (!map.contains(range.first) || !map.contains(range.last)) return false;
+    while (range.first <= range.last && is_submap_pruned(unavailable, range.first)) ++range.first;
+    while (range.first <= range.last && is_submap_pruned(unavailable, range.last)) --range.last;
+    if (range.first > range.last) return false;
+    edits.push_back(range);
+    refresh(map, unavailable);
+    return true;
+  }
+
   // Keep partially typed endpoints out of the preview and the merge. Sorting
   // a range after each digit could move the endpoint the user didn't edit.
   SubmapRange input_range(int index) const { return editing == index ? input : edits[index]; }
