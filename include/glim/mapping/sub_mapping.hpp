@@ -72,7 +72,7 @@ public:
 private:
   void insert_keyframe(const int current, const EstimationFrame::ConstPtr& odom_frame);
 
-  SubMap::Ptr create_submap(bool force_create = false) const;
+  SubMap::Ptr create_submap(bool force_create = false);
 
 private:
   using Params = SubMappingParams;
@@ -80,6 +80,7 @@ private:
 
   std::mt19937 mt;
   int submap_count;
+  int missing_gravity = 0;
   double imu_covered_duration = 0.0;
 
   std::unique_ptr<IMUIntegration> imu_integration;

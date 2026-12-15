@@ -1,3 +1,4 @@
+#include <glim/mapping/mapping_metrics.hpp>
 #include <glim/mapping/async_global_mapping.hpp>
 
 #include <stdexcept>
@@ -69,6 +70,7 @@ void AsyncGlobalMapping::insert_imu(const double stamp, const Eigen::Vector3d& l
 }
 
 void AsyncGlobalMapping::insert_submap(const SubMap::Ptr& submap) {
+  MappingMetrics::on_submit(submap->id, MappingMetrics::Clock::now());
   input_submap_queue.push_back(submap);
 }
 
@@ -205,7 +207,9 @@ void AsyncGlobalMapping::run() {
 #endif
 
     for (const auto& submap : submaps) {
+      const auto start = MappingMetrics::Clock::now();
       global_mapping->insert_submap(submap);
+      MappingMetrics::on_global(submap->id, start, MappingMetrics::Clock::now());
     }
 
     last_optimization_time = std::chrono::high_resolution_clock::now();

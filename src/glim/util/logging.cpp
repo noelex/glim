@@ -43,6 +43,7 @@ std::shared_ptr<spdlog::logger> create_module_logger(const std::string& module_n
 
   logger = spdlog::stdout_color_mt(module_name);
   logger->sinks().push_back(get_ringbuffer_sink());
+  logger->set_level(get_default_logger()->level());
 
   if (!config.param<bool>("logging", "save_logs", true)) {
     return logger;
@@ -59,8 +60,6 @@ std::shared_ptr<spdlog::logger> create_module_logger(const std::string& module_n
     auto file_sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(log_dir + "/glim_" + log_filename + ".log", true);
     logger->sinks().push_back(file_sink);
   }
-
-  logger->set_level(get_default_logger()->level());
 
   return logger;
 }

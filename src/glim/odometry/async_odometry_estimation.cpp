@@ -1,3 +1,4 @@
+#include <glim/mapping/mapping_metrics.hpp>
 #include <glim/odometry/async_odometry_estimation.hpp>
 #include <glim/odometry/odometry_health.hpp>
 
@@ -173,7 +174,9 @@ void AsyncOdometryEstimation::run(OdometryHealth* health) {
       bool unsupported = health && !frame->size();
       if (!unsupported) {
         std::vector<EstimationFrame::ConstPtr> marginalized;
+        const auto start = MappingMetrics::Clock::now();
         auto state = odometry_estimation->insert_frame(frame, marginalized);
+        MappingMetrics::on_odometry(MappingMetrics::ms(start, MappingMetrics::Clock::now()));
         if (health && state) {
           OdometryHealth::validate(*state);
           unsupported = state->custom_data.count(OdometryHealth::no_lidar_support);

@@ -1,3 +1,4 @@
+#include <glim/mapping/mapping_metrics.hpp>
 #include <glim/odometry/odometry_estimation_imu.hpp>
 #include <glim/odometry/odometry_health.hpp>
 
@@ -273,7 +274,9 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
 
   // IMU integration between LiDAR scans (inter-scan)
   if (gravity_feedback) {
-    if (const auto down = gravity_feedback->advance(raw_frame->stamp, raw_frame->stamp - last_stamp)) {
+    const auto down = gravity_feedback->advance(raw_frame->stamp, raw_frame->stamp - last_stamp);
+    MappingMetrics::on_feedback(down.has_value());
+    if (down) {
       imu_integration->set_gravity_direction(*down);
     }
   }

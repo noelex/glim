@@ -1,3 +1,4 @@
+#include <glim/mapping/mapping_metrics.hpp>
 #include <glim/mapping/callbacks.hpp>
 
 namespace glim {
@@ -34,4 +35,10 @@ CallbackSlot<void(const gtsam::NonlinearFactorGraph&)> GlobalMappingCallbacks::r
 CallbackSlot<void(const SessionMergeOptions&)> GlobalMappingCallbacks::request_to_merge_sessions;
 CallbackSlot<void()> GlobalMappingCallbacks::request_to_recover;
 CallbackSlot<void(double)> GlobalMappingCallbacks::request_to_find_overlapping_submaps;
+
+CallbackSlot<void(double)> MappingMetrics::on_odometry;
+CallbackSlot<void(bool)> MappingMetrics::on_feedback;
+CallbackSlot<void(const MappingMetrics::Local&)> MappingMetrics::on_local;
+CallbackSlot<void(int, MappingMetrics::Clock::time_point)> MappingMetrics::on_submit;
+CallbackSlot<void(int, MappingMetrics::Clock::time_point, MappingMetrics::Clock::time_point)> MappingMetrics::on_global;
 }  // namespace glim

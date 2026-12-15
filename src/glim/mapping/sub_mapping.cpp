@@ -1,4 +1,5 @@
 #include <glim/mapping/sub_mapping.hpp>
+#include <glim/mapping/mapping_metrics.hpp>
 #include <glim/odometry/submap_gravity_feedback.hpp>
 
 #include <chrono>
@@ -403,7 +404,12 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
   if (odom_frames.size() >= 2) {
     // Drop unnecessary points data
     // The last frame may be required to compute the relative pose factor
-    odom_frames[odom_frames.size() - 2] = odom_frames[odom_frames.size() - 2]->clone_wo_points();
+    auto& previous = odom_frames[odom_frames.size() - 2];
+    auto compact = previous->clone_wo_points();
+    // Keep just the gravity used for this scan until the center frame is known.
+    const auto gravity = previous->custom_data.find(SubmapGravityFeedback::deskew_gravity_key);
+    if (gravity != previous->custom_data.end()) compact->custom_data.insert(*gravity);
+    previous = std::move(compact);
   }
 
   auto new_submap = create_submap();
@@ -507,14 +513,18 @@ void SubMapping::insert_keyframe(const int current, const EstimationFrame::Const
   keyframe_indices.push_back(current);
 }
 
-SubMap::Ptr SubMapping::create_submap(bool force_create) const {
+SubMap::Ptr SubMapping::create_submap(bool force_create) {
   logger->debug("|keyframes|={}", keyframes.size());
   if (keyframes.empty() || (!force_create && keyframes.size() < params.max_num_keyframes)) {
     return nullptr;
   }
 
   logger->debug("create_submap");
-  const auto solve_start = std::chrono::steady_clock::now();
+  using Clock = MappingMetrics::Clock;
+  MappingMetrics::Local metrics;
+  metrics.id = submap_count;
+  metrics.gravity_enabled = params.enable_gravity_estimation;
+  const auto solve_start = Clock::now();
   // Optimization
   Callbacks::on_optimize_submap(*graph, *values);
   gtsam_points::LevenbergMarquardtExtParams lm_params;
@@ -546,6 +556,7 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
     }
   }
 
+  metrics.solve_ms = MappingMetrics::ms(solve_start, Clock::now());
   // Create a submap by merging optimized frames
   SubMap::Ptr submap(new SubMap);
   submap->id = 0;
@@ -553,28 +564,39 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
   const int center = odom_frames.size() / 2;
   if (params.enable_gravity_estimation) {
     const double duration = odom_frames.back()->stamp - odom_frames.front()->stamp;
+    if (duration > 0.0) metrics.imu_coverage = imu_covered_duration / duration;
+    if (const auto* down = odom_frames[center]->get_custom_data<Eigen::Vector3d>(SubmapGravityFeedback::deskew_gravity_key)) {
+      if (down->allFinite() && down->norm() > 0.0) metrics.applied_down = down->normalized();
+    }
     if (odom_frames.front()->frame_id != FrameID::IMU || odom_frames[center]->frame_id != FrameID::IMU) {
-      logger->info("gravity submap={} skipped: missing IMU poses", submap_count);
+      logger->debug("gravity submap={} skipped: missing IMU poses", submap_count);
     } else if (!optimized_ok) {
-      logger->info("gravity submap={} skipped: optimization failed", submap_count);
+      logger->debug("gravity submap={} skipped: optimization failed", submap_count);
     } else if (duration <= 0.0 || imu_covered_duration < minimum_imu_coverage * duration) {
-      logger->info("gravity submap={} skipped: IMU factor coverage={:.3f}/{:.3f} s", submap_count, imu_covered_duration, duration);
+      logger->debug("gravity submap={} skipped: IMU factor coverage={:.3f}/{:.3f} s", submap_count, imu_covered_duration, duration);
     } else if (imu_covered_duration < minimum_imu_duration) {
-      logger->info("gravity submap={} skipped: IMU factor duration={:.3f} s below {:.1f} s", submap_count, imu_covered_duration, minimum_imu_duration);
+      logger->debug("gravity submap={} skipped: IMU factor duration={:.3f} s below {:.1f} s", submap_count, imu_covered_duration, minimum_imu_duration);
     } else {
       try {
         const auto covariance_start = std::chrono::steady_clock::now();
         submap->gravity = gravity_observation(optimizer, X(center));
-        const Eigen::Vector3d tilt_initial = odom_frames[center]->T_world_imu.linear().transpose() * Eigen::Vector3d(0, 0, -1);
-        const auto& tilt_final = submap->gravity->direction;
-        const double tilt_change = std::atan2(tilt_initial.cross(tilt_final).norm(), tilt_initial.dot(tilt_final)) / degrees_to_radians;
-        const auto ms = [](const auto& start, const auto& end) { return std::chrono::duration<double, std::milli>(end - start).count(); };
-        logger->info("gravity submap={} tilt_change_deg={:.3f} imu_coverage={:.3f} solve_ms={:.1f} covariance_ms={:.1f}",
-          submap_count, tilt_change, imu_covered_duration / duration, ms(solve_start, covariance_start), ms(covariance_start, std::chrono::steady_clock::now()));
+        metrics.covariance_ms = MappingMetrics::ms(covariance_start, Clock::now());
+        metrics.estimated_down = odom_frames[center]->T_world_imu.linear() * submap->gravity->direction;
+        const auto& down = *metrics.estimated_down;
+        const double tilt = std::atan2(down.head<2>().norm(), -down.z()) / degrees_to_radians;
+        logger->debug("gravity submap={} tilt_change_deg={:.3f} imu_coverage={:.3f} solve_ms={:.1f} covariance_ms={:.1f}",
+          submap_count, tilt, *metrics.imu_coverage, metrics.solve_ms, *metrics.covariance_ms);
       } catch (const std::exception& e) {
-        logger->info("gravity submap={} skipped: {}", submap_count, e.what());
+        logger->debug("gravity submap={} skipped: {}", submap_count, e.what());
       }
     }
+    if (submap->gravity) {
+      if (missing_gravity >= 3) logger->info("Submap gravity recovered at submap {}", submap_count);
+      missing_gravity = 0;
+    } else if (!force_create && ++missing_gravity == 3) {
+      logger->warn("No gravity estimate for 3 consecutive complete submaps, last submap {}", submap_count);
+    }
+    metrics.missing_gravity = missing_gravity;
   }
   submap->T_world_origin = Eigen::Isometry3d(values->at<gtsam::Pose3>(X(center)).matrix());
   submap->T_origin_endpoint_L = submap->T_world_origin.inverse() * Eigen::Isometry3d(values->at<gtsam::Pose3>(X(0)).matrix());
@@ -598,6 +620,7 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
   }
   submap->local_endpoint_velocities = submap->endpoint_velocities_in_origin();
 
+  const auto merge_start = Clock::now();
   logger->debug("merge frames");
   std::vector<gtsam_points::PointCloud::ConstPtr> keyframes_to_merge(keyframes.size());
   std::vector<Eigen::Isometry3d> poses_to_merge(keyframes.size());
@@ -617,6 +640,10 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
     submap->frame = gtsam_points::merge_frames(poses_to_merge, keyframes_to_merge, params.submap_downsample_resolution, params.submap_target_num_points);
   }
   logger->debug("|merged_submap|={}", submap->frame->size());
+  metrics.created = Clock::now();
+  metrics.merge_ms = MappingMetrics::ms(merge_start, metrics.created);
+  metrics.local_ms = MappingMetrics::ms(solve_start, metrics.created);
+  MappingMetrics::on_local(metrics);
 
   return submap;
 }
