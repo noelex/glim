@@ -65,7 +65,9 @@ void MappingCapacity::update_memory(size_t free_bytes, size_t total_bytes) {
     return;
   }
   // Leave room for the front end, optimizer workspaces and other GPU users.
-  const double budget = std::max(0.0, free_bytes - 0.15 * total_bytes);
+  constexpr double max_reserve_bytes = 512.0 * 1024 * 1024;
+  const double reserve = std::min(0.05 * total_bytes, max_reserve_bytes);
+  const double budget = std::max(0.0, free_bytes - reserve);
 
   // Seed with one virtual submap. Use the more conservative of the whole
   // session and recent observations when the environment changes.

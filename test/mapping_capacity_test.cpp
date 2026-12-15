@@ -9,7 +9,7 @@ namespace {
 TEST(MappingCapacity, StartupAndUnavailableMemory) {
   MappingCapacity estimate({15, 0.2, 100});
   EXPECT_FALSE(estimate.remaining_distance());
-  estimate.update_memory(950, 1000);
+  estimate.update_memory(850, 1000);
   EXPECT_DOUBLE_EQ(estimate.remaining_distance().value(), 24);
   EXPECT_FALSE(estimate.remaining_seconds());
   estimate.update_memory(100, 1000);
@@ -18,39 +18,55 @@ TEST(MappingCapacity, StartupAndUnavailableMemory) {
   EXPECT_FALSE(estimate.remaining_distance());
 }
 
+TEST(MappingCapacity, ReservesFivePercentCappedAt512MiB) {
+  constexpr size_t mib = 1024 * 1024;
+  // One 1 MiB submap per meter, counting only whole submaps.
+  MappingCapacity small({1, 1, mib});
+  small.update_memory(1024 * mib, 4096 * mib);
+  EXPECT_EQ(small.remaining_distance(), 819);
+
+  MappingCapacity large({1, 1, mib});
+  large.update_memory(513 * mib, 16384 * mib);
+  EXPECT_EQ(large.remaining_distance(), 1);
+  large.update_memory(512 * mib, 16384 * mib);
+  EXPECT_EQ(large.remaining_distance(), 0);
+  large.update_memory(511 * mib, 16384 * mib);
+  EXPECT_EQ(large.remaining_distance(), 0);
+}
+
 TEST(MappingCapacity, UsesMeasuredBytesWhenThereIsNoPointLimit) {
   MappingCapacity estimate({10, 1, 0});
-  estimate.update_memory(950, 1000);
+  estimate.update_memory(850, 1000);
   EXPECT_FALSE(estimate.remaining_distance());
   estimate.add_submap(200);
-  estimate.update_memory(950, 1000);
+  estimate.update_memory(850, 1000);
   EXPECT_EQ(estimate.remaining_distance(), 40);
   estimate.add_submap(600);
-  estimate.update_memory(950, 1000);
+  estimate.update_memory(850, 1000);
   EXPECT_EQ(estimate.remaining_distance(), 20);
 }
 
 TEST(MappingCapacity, AccountsForLagAndPartiallyFilledSubmapsOnce) {
   MappingCapacity estimate({4, 1, 100});
-  estimate.update_memory(950, 1000);
+  estimate.update_memory(850, 1000);
   for (int i = 0; i <= 8; ++i) estimate.add_odometry(i, {double(i), 0});
   // Eight meters walked, with only the first two processed by submapping.
   estimate.add_keyframe(1);
   estimate.add_keyframe(2);
-  estimate.update_memory(950, 1000);
+  estimate.update_memory(850, 1000);
   EXPECT_EQ(estimate.remaining_distance(), 24);
   estimate.add_keyframe(3);
   estimate.add_keyframe(4);
-  estimate.update_memory(950, 1000);
+  estimate.update_memory(850, 1000);
   EXPECT_EQ(estimate.remaining_distance(), 24);
   estimate.add_submap(100);
-  estimate.update_memory(850, 1000);
+  estimate.update_memory(750, 1000);
   EXPECT_EQ(estimate.remaining_distance(), 24);
   estimate.add_keyframe(8);
-  estimate.update_memory(850, 1000);
+  estimate.update_memory(750, 1000);
   EXPECT_GT(estimate.remaining_distance(), 24);
   EXPECT_LT(estimate.remaining_distance(), 27);
-  estimate.update_memory(250, 1000);
+  estimate.update_memory(150, 1000);
   EXPECT_EQ(estimate.remaining_distance(), 3);
 }
 
@@ -62,7 +78,7 @@ TEST(MappingCapacity, BacklogBeyondHistoryDoesNotInflateSpacing) {
     estimate.add_keyframe(i);
     if (i % 15 == 0) estimate.add_submap(100);
   }
-  estimate.update_memory(950, 1000);
+  estimate.update_memory(850, 1000);
   EXPECT_EQ(estimate.distance(), 270);
   EXPECT_DOUBLE_EQ(estimate.remaining_distance().value(), 120);
 }
@@ -83,7 +99,7 @@ TEST(MappingCapacity, ResumesLearningAtNextCompleteBlockAfterHistoryExpires) {
   estimate.add_keyframe(128);
   estimate.add_submap(100);
   estimate.add_submap(100);
-  estimate.update_memory(950, 1000);
+  estimate.update_memory(850, 1000);
   // Four pending keyframes leave 12 slots. The seed and two complete blocks
   // give (1 + 2 + 2) / 3 meters per slot.
   EXPECT_DOUBLE_EQ(estimate.remaining_distance().value(), 20);
@@ -96,7 +112,7 @@ TEST(MappingCapacity, LearnsActualSpacingAndTracksRetracedPath) {
   estimate.add_keyframe(1);
   estimate.add_odometry(2, {0, 0});
   estimate.add_keyframe(2);
-  estimate.update_memory(950, 1000);
+  estimate.update_memory(850, 1000);
   EXPECT_EQ(estimate.distance(), 4);
   // One observed submap at 2 m/keyframe and the initial 1 m/keyframe.
   EXPECT_EQ(estimate.remaining_distance(), 21);
@@ -104,7 +120,7 @@ TEST(MappingCapacity, LearnsActualSpacingAndTracksRetracedPath) {
 
 TEST(MappingCapacity, OnlyMovingTimeContributesToSpeed) {
   MappingCapacity estimate({10, 1, 100});
-  estimate.update_memory(950, 1000);
+  estimate.update_memory(850, 1000);
   for (int i = 0; i <= 30; ++i) estimate.add_odometry(i, {i % 2 * 0.01, 0});
   EXPECT_EQ(estimate.distance(), 0);
   EXPECT_FALSE(estimate.remaining_seconds());

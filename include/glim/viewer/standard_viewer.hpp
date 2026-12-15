@@ -67,6 +67,7 @@ private:
   std::optional<State> mapping_state;
   std::unique_ptr<MappingCapacity> capacity;
   double next_memory_sample = 0.0;
+  std::string gpu_memory_usage;
   std::string stop_reason;
   std::string save_error;
   bool show_stop_dialog = false;

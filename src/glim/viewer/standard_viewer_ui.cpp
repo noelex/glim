@@ -146,6 +146,11 @@ void StandardViewer::mapping_capacity_ui() {
     size_t free = 0, total = 0;
     gtsam_points::cuda_mem_get_info(&free, &total);
     capacity->update_memory(free, total);
+    if (total > 0 && free <= total) {
+      constexpr double gib = 1024.0 * 1024 * 1024;
+      const auto used = total - free;
+      gpu_memory_usage = fmt::format("{:.2f} / {:.2f} GiB, {:.0f}%", used / gib, total / gib, 100.0 * used / total);
+    }
     next_memory_sample = ImGui::GetTime() + 1.0;
   }
 #endif
@@ -175,12 +180,12 @@ void StandardViewer::mapping_capacity_ui() {
     if (*seconds < 60) ImGui::TextUnformatted("|  <1 min");
     else ImGui::Text("|  ~%.0f min", *seconds / 60);
   }
-  if (mapping_state == State::Replay) {
-    if (left <= 0.05) ImGui::TextColored(color, "Low GPU memory.");
+  if (left <= 0.05) {
+    ImGui::TextColored(color, "Low GPU memory (%s)", gpu_memory_usage.c_str());
     return;
   }
-  if (left <= 0.05) ImGui::TextColored(color, "Low GPU memory. Stop and save.");
-  else if (left <= 0.15) ImGui::TextColored(color, "Finish this loop and save soon.");
+  if (mapping_state == State::Replay) return;
+  if (left <= 0.15) ImGui::TextColored(color, "Finish this loop and save soon.");
   else if (left <= 0.30) ImGui::TextColored(color, "Plan to finish this session.");
 }
 
