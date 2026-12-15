@@ -4,6 +4,7 @@
 #include <glim/mapping/global_mapping.hpp>
 #include <glim/mapping/async_global_mapping.hpp>
 #include <glim/viewer/interactive_viewer.hpp>
+#include <glim/viewer/offline_map_callbacks.hpp>
 
 namespace guik {
 class ProgressModal;
@@ -14,7 +15,8 @@ namespace glim {
 
 class OfflineViewer : public InteractiveViewer {
 public:
-  OfflineViewer(const std::string& init_map_path = "", const std::string& export_map_path = "");
+  OfflineViewer(const std::string& init_map_path = "", const std::string& export_map_path = "",
+                std::shared_ptr<OfflineMapCallbacks> callbacks = nullptr);
   virtual ~OfflineViewer() override;
 
 private:
@@ -31,6 +33,7 @@ private:
 private:
   std::string init_map_path;
   std::string export_map_path;
+  std::shared_ptr<OfflineMapCallbacks> map_callbacks;
   std::unordered_set<std::string> imported_shared_libs;
   std::unique_ptr<AsyncGlobalMapping> async_global_mapping;
   bool refinement_enabled = false;

@@ -16,7 +16,8 @@
 
 namespace glim {
 
-OfflineViewer::OfflineViewer(const std::string& init_map_path, const std::string& export_map_path) : init_map_path(init_map_path), export_map_path(export_map_path) {}
+OfflineViewer::OfflineViewer(const std::string& init_map_path, const std::string& export_map_path, std::shared_ptr<OfflineMapCallbacks> callbacks)
+: init_map_path(init_map_path), export_map_path(export_map_path), map_callbacks(std::move(callbacks)) {}
 
 OfflineViewer::~OfflineViewer() {}
 
@@ -309,6 +310,7 @@ std::shared_ptr<glim::GlobalMapping> OfflineViewer::load_map(guik::ProgressInter
     return nullptr;
   }
 
+  if (map_callbacks) map_callbacks->on_map_loaded(path, async_global_mapping != nullptr);
   invoke([this, recordings = global_mapping->recordings()] { inspector->set_recordings(recordings); });
   return global_mapping;
 }
@@ -317,7 +319,9 @@ bool OfflineViewer::save_map(guik::ProgressInterface& progress, const std::strin
   progress.set_title("Save map");
   progress.set_text("Now saving");
   try {
-    return async_global_mapping->save(path);
+    if (!async_global_mapping->save(path)) return false;
+    if (map_callbacks) map_callbacks->on_map_saved(path);
+    return true;
   } catch (const std::exception& e) {
     logger->error("Failed to save map: {}", e.what());
     return false;
