@@ -17,6 +17,12 @@
 #include <guik/viewer/light_viewer.hpp>
 
 namespace glim {
+namespace {
+struct RegistrationResult {
+  std::string message;
+  bool failed = false;
+};
+}  // namespace
 
 OfflineViewer::OfflineViewer(const std::string& init_map_path, const std::string& export_map_path, std::shared_ptr<OfflineMapCallbacks> callbacks)
 : init_map_path(init_map_path), export_map_path(export_map_path), map_callbacks(std::move(callbacks)) {}
@@ -55,6 +61,7 @@ void OfflineViewer::draw_continuous_optimization(bool graph_editing) {
   } else if (async_global_mapping && async_global_mapping->optimization_limit_reached()) {
     ImGui::SameLine();
     ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.2f, 1.0f), "Did not converge");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("The iteration limit was reached. Check alignment and use Optimize to continue.");
   }
   ImGui::EndDisabled();
 }
@@ -65,7 +72,6 @@ void OfflineViewer::draw_refinement_controls() {
   }
   if (ImGui::Button("Refine")) {
     pending_registration_action = GlobalMapping::RegistrationAction::REFINE;
-    async_global_mapping->set_continuous_optimization(false);
   }
   if (ImGui::IsItemHovered()) {
     ImGui::SetTooltip("Optimize with the finest active VGICP level. Keep coarse levels on pairs without fine matches.");
@@ -73,10 +79,12 @@ void OfflineViewer::draw_refinement_controls() {
   ImGui::SameLine();
   if (ImGui::Button("Restore coarse")) {
     pending_registration_action = GlobalMapping::RegistrationAction::RESTORE_COARSE;
-    async_global_mapping->set_continuous_optimization(false);
   }
   if (ImGui::IsItemHovered()) {
     ImGui::SetTooltip("Rebuild all coarser levels of existing VGICP pairs and optimize from the current poses.");
+  }
+  if (ImGui::GetTime() < registration_notice_until) {
+    ImGui::TextDisabled("%s", registration_notice.c_str());
   }
 }
 
@@ -159,7 +167,8 @@ void OfflineViewer::main_menu() {
   if (pending_registration_action) {
     const auto action = *pending_registration_action;
     pending_registration_action.reset();
-    progress_modal->open<std::string>("registration", [this, action](guik::ProgressInterface& progress) {
+    registration_notice_until = 0;
+    progress_modal->open<RegistrationResult>("registration", [this, action](guik::ProgressInterface& progress) -> RegistrationResult {
       const bool refine = action == GlobalMapping::RegistrationAction::REFINE;
       progress.set_title(refine ? "Refine map" : "Restore coarse levels");
       progress.set_maximum(1);
@@ -169,25 +178,24 @@ void OfflineViewer::main_menu() {
           progress.set_current(step);
           progress.set_text(text);
         };
-        bool limit_reached = false;
-        const auto changed = async_global_mapping->change_registration_levels(action, report_progress, &limit_reached);
+        const auto changed = async_global_mapping->change_registration_levels(action, report_progress);
         if (!changed) {
-          return std::string(refine ? "No coarse VGICP factors can be removed. Pairs without fine matches retain their coarse levels." : "No coarse VGICP factors to restore.");
+          return {refine ? "No coarse levels to remove." : "No coarse levels to restore."};
         }
-        if (limit_reached) {
-          return std::string(refine ? "Refinement applied." : "Coarse levels restored.") +
-                 " Optimization reached the iteration limit without converging. Use Optimize to continue.";
-        }
-        return std::string();
+        return {};
       } catch (const std::exception& e) {
         logger->error("Registration edit failed: {}", e.what());
-        return std::string("Registration edit failed. ") + e.what();
+        return {std::string("Registration edit failed. ") + e.what(), true};
       }
     });
   }
-  const auto registration_result = progress_modal->run<std::string>("registration");
-  if (registration_result && !registration_result->empty()) {
-    pfd::message("Registration", *registration_result).result();
+  if (const auto result = progress_modal->run<RegistrationResult>("registration")) {
+    if (result->failed) {
+      pfd::message("Registration", result->message, pfd::choice::ok, pfd::icon::error).result();
+    } else if (!result->message.empty()) {
+      registration_notice = result->message;
+      registration_notice_until = ImGui::GetTime() + 5.0;
+    }
   }
 
   // open map
@@ -304,6 +312,7 @@ void OfflineViewer::main_menu() {
     if (async_global_mapping) {
       logger->info("Closing map");
       refinement_enabled = false;
+      registration_notice_until = 0;
       async_global_mapping->join();
       async_global_mapping.reset();
       clear();

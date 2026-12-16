@@ -38,6 +38,8 @@ private:
   std::unique_ptr<AsyncGlobalMapping> async_global_mapping;
   bool refinement_enabled = false;
   std::optional<GlobalMapping::RegistrationAction> pending_registration_action;
+  std::string registration_notice;
+  double registration_notice_until = 0;
   std::unique_ptr<guik::ProgressModal> progress_modal;
 };
 

@@ -151,14 +151,22 @@ std::size_t AsyncGlobalMapping::change_registration_levels(
   GlobalMapping::RegistrationAction action,
   const GlobalMapping::RefinementProgress& progress,
   bool* limit_reached) {
-  set_continuous_optimization(false);
+  if (optimization.load().running()) set_continuous_optimization(false);
   std::lock_guard<std::mutex> lock(global_mapping_mutex);
   apply_graph_requests();
   const auto mapping = std::dynamic_pointer_cast<GlobalMapping>(global_mapping);
   if (!mapping) {
     throw std::logic_error("Registration refinement requires a VGICP map");
   }
-  return mapping->change_registration_levels(action, progress, limit_reached);
+  // A failed or no-op edit leaves the previous convergence status intact.
+  bool reached = false;
+  if (!limit_reached) limit_reached = &reached;
+  auto previous = optimization.load();
+  const auto changed = mapping->change_registration_levels(action, progress, limit_reached);
+  if (changed && !previous.running()) {
+    optimization.compare_exchange_strong(previous, {*limit_reached ? Phase::LIMIT_REACHED : Phase::STOPPED});
+  }
+  return changed;
 }
 
 // Dequeue only under global_mapping_mutex, so a synchronous graph operation
