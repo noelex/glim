@@ -166,7 +166,7 @@ void SubmapInspector::switch_map(int map) {
   invalidate_hover();
   camera_target = -1;
   sync_input();
-  if (follow && selectable(current().selected)) focus(current().selected);
+  focus(current().selected);
   v.scene_dirty = true;
 }
 
@@ -183,9 +183,11 @@ void SubmapInspector::select(int id, Scroll scroll) {
     selected_candidates = {};
     sync_input();
     camera_target = -1;
-    if (follow && id >= 0) focus(id);
   }
-  if (id >= 0 && scroll != Scroll::Keep) m.reveal(id, scroll == Scroll::Center);
+  if (id < 0) return;
+  // Selecting the same submap again recenters the camera after manual panning.
+  focus(id);
+  if (scroll != Scroll::Keep) m.reveal(id, scroll == Scroll::Center);
 }
 
 void SubmapInspector::jump(int id) {
@@ -226,7 +228,7 @@ void SubmapInspector::focus(int id) {
 }
 
 void SubmapInspector::poses_changed() {
-  if (offline && follow && selectable(current().selected) && camera_target < 0) {
+  if (offline && selectable(current().selected) && camera_target < 0) {
     guik::viewer()->lookat(v.submap_poses[current().selected].translation());
   }
 }

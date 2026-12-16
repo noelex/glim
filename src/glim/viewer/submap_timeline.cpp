@@ -101,8 +101,6 @@ void SubmapInspector::timeline() {
   if (ImGui::Button("Focus")) focus(m.selected);
   ImGui::EndDisabled();
   ImGui::SameLine();
-  if (ImGui::Checkbox("Follow", &follow) && follow) focus(m.selected);
-  ImGui::SameLine();
   if (ImGui::Button("-")) m.zoom(m.pitch / 1.25f, m.width / 2);
   ImGui::SameLine();
   if (ImGui::Button("+")) m.zoom(m.pitch * 1.25f, m.width / 2);
@@ -177,10 +175,7 @@ void SubmapInspector::timeline() {
   if (ImGui::IsItemActive() && ImGui::IsMouseDragging(2)) m.pan(m.left - io.MouseDelta.x / m.pitch);
   if (hovered && pointer < m.x(m.end)) {
     const int id = m.at(pointer);
-    if (ImGui::IsMouseClicked(0) && selectable(id)) {
-      select(id, Scroll::Keep);
-      if (ImGui::IsMouseDoubleClicked(0)) focus(id);
-    }
+    if (ImGui::IsMouseClicked(0)) select(id, Scroll::Keep);
     inspect_cell(id);
   }
   if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0)) {
@@ -188,7 +183,7 @@ void SubmapInspector::timeline() {
     const float speed = std::max(0.0f, pointer - m.width + edge) - std::max(0.0f, edge - pointer);
     m.pan(m.left + std::clamp(speed / edge, -1.0f, 1.0f) * io.DeltaTime * 640 / m.pitch);
     const int id = m.at(pointer);
-    if (selectable(id)) select(id, Scroll::Keep);
+    if (id != m.selected) select(id, Scroll::Keep);
   }
 
   if (!io.MouseDown[1]) timeline_pressed = -1;

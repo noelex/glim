@@ -87,7 +87,7 @@ struct Candidates {
   int current() const { return ids.empty() ? -1 : ids[index]; }
 
   void update(const std::vector<Marker>& markers, const Eigen::Vector2f& cursor) {
-    // Follow can move the scene under a stationary cursor. Keep the cycled
+    // Focusing can move the scene under a stationary cursor. Keep the cycled
     // target through small hand movements only while it is still a hit.
     const int previous = cycling && (cursor - anchor).squaredNorm() < 9.0f ? current() : -1;
     cycling = false;
