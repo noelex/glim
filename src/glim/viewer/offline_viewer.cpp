@@ -24,8 +24,10 @@ struct RegistrationResult {
 };
 }  // namespace
 
-OfflineViewer::OfflineViewer(const std::string& init_map_path, const std::string& export_map_path, std::shared_ptr<OfflineMapCallbacks> callbacks)
-: init_map_path(init_map_path), export_map_path(export_map_path), map_callbacks(std::move(callbacks)) {}
+OfflineViewer::OfflineViewer(const std::string& init_map_path, const std::string& export_map_path,
+                             std::shared_ptr<OfflineMapCallbacks> callbacks, bool enable_optimization)
+: init_map_path(init_map_path), export_map_path(export_map_path), map_callbacks(std::move(callbacks)),
+  enable_optimization(enable_optimization && export_map_path.empty()) {}
 
 OfflineViewer::~OfflineViewer() {}
 
@@ -296,7 +298,8 @@ void OfflineViewer::main_menu() {
   }
   auto export_result = progress_modal->run<bool>("export");
 
-  if (async_global_mapping && !export_map_path.empty()) {
+  // Reopen the shared progress popup on the frame after the load popup closes.
+  if (async_global_mapping && !export_map_path.empty() && !open_result) {
     logger->info("Exporting map to {}", export_map_path);
     const std::string path = export_map_path;
     progress_modal->open<bool>("auto_export", [this, path](guik::ProgressInterface& progress) { return export_map(progress, path); });
@@ -330,14 +333,7 @@ std::shared_ptr<glim::GlobalMapping> OfflineViewer::load_map(guik::ProgressInter
   if (global_mapping == nullptr) {  // if no map is loaded yet initialize new GlobalMapping
     glim::GlobalMappingParams params;
     params.offline = true;
-
-    if (!export_map_path.empty()) {
-      params.enable_optimization = false;
-    } else {
-      const auto result = pfd::message("Confirm", "Do optimization?", pfd::choice::yes_no).result();
-      params.enable_optimization = (result == pfd::button::ok) || (result == pfd::button::yes);
-    }
-
+    params.enable_optimization = enable_optimization;
     logger->info("enable_optimization={}", params.enable_optimization);
     global_mapping.reset(new glim::GlobalMapping(params));
   }

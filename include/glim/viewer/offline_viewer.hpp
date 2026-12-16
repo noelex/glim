@@ -16,7 +16,7 @@ namespace glim {
 class OfflineViewer : public InteractiveViewer {
 public:
   OfflineViewer(const std::string& init_map_path = "", const std::string& export_map_path = "",
-                std::shared_ptr<OfflineMapCallbacks> callbacks = nullptr);
+                std::shared_ptr<OfflineMapCallbacks> callbacks = nullptr, bool enable_optimization = true);
   virtual ~OfflineViewer() override;
 
 private:
@@ -36,6 +36,7 @@ private:
   std::shared_ptr<OfflineMapCallbacks> map_callbacks;
   std::unordered_set<std::string> imported_shared_libs;
   std::unique_ptr<AsyncGlobalMapping> async_global_mapping;
+  const bool enable_optimization;
   bool refinement_enabled = false;
   std::optional<GlobalMapping::RegistrationAction> pending_registration_action;
   std::string registration_notice;

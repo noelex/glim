@@ -26,7 +26,7 @@ ros2 run glim_ros offline_viewer
 
 ### Open mapping sessions
 
-1. Open the first session : `File` -> `Open New Map` -> `Select the first dump directory` -> Select `Yes` on the dialog to enable optimization.
+1. Choose `File` → `Open New Map` and select the first dump directory. Optimization is enabled by default.
 2. Open the second session : `File` -> `Open Additional Map` -> `Select the second dump directory`.
 
 [![Image](https://github.com/user-attachments/assets/ad96720e-8dee-4e81-adbd-ac370bd0c646)](https://github.com/user-attachments/assets/ad96720e-8dee-4e81-adbd-ac370bd0c646)
