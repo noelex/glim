@@ -1,6 +1,7 @@
 #include <glim/mapping/mapping_metrics.hpp>
 #include <glim/odometry/odometry_estimation_imu.hpp>
 #include <glim/odometry/odometry_health.hpp>
+#include <glim/odometry/scan_geometry.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -223,6 +224,7 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
     if (gravity_feedback) {
       new_frame->custom_data[SubmapGravityFeedback::key] = gravity_feedback;
     }
+    new_frame->custom_data[ScanGeometry::key] = std::make_shared<ScanGeometry>(ScanGeometry::compute(*new_frame, -Eigen::Vector3d::UnitZ()));
     create_frame(new_frame);
 
     Callbacks::on_new_frame(new_frame);
@@ -380,6 +382,8 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
     new_frame->custom_data[SubmapGravityFeedback::deskew_gravity_key] =
       std::make_shared<Eigen::Vector3d>(imu_integration->integrated_measurements().p().n_gravity);
   }
+  new_frame->custom_data[ScanGeometry::key] =
+    std::make_shared<ScanGeometry>(ScanGeometry::compute(*new_frame, imu_integration->integrated_measurements().p().n_gravity));
   create_frame(new_frame);
 
   Callbacks::on_new_frame(new_frame);

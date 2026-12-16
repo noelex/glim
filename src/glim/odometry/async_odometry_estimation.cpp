@@ -75,6 +75,7 @@ void AsyncOdometryEstimation::run(OdometryHealth* health) {
   constexpr double max_lidar_loss_sec = 1.0;
   std::optional<double> lost_since;
   bool loss_timeout = false;
+  bool skipped_empty_scan = false;
   std::vector<EstimationFrame::ConstPtr> pending;
   const auto publish = [&] {
     if (health) {
@@ -172,10 +173,14 @@ void AsyncOdometryEstimation::run(OdometryHealth* health) {
       // Empty scans cannot initialize a target or constrain a pose. Keep the
       // IMU samples for integration through a short interruption.
       bool unsupported = health && !frame->size();
-      if (!unsupported) {
+      if (unsupported) {
+        skipped_empty_scan = true;
+      } else {
+        frame->after_empty_scan = skipped_empty_scan;
         std::vector<EstimationFrame::ConstPtr> marginalized;
         const auto start = MappingMetrics::Clock::now();
         auto state = odometry_estimation->insert_frame(frame, marginalized);
+        if (state) skipped_empty_scan = false;
         MappingMetrics::on_odometry(MappingMetrics::ms(start, MappingMetrics::Clock::now()));
         if (health && state) {
           OdometryHealth::validate(*state);

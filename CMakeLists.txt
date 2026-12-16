@@ -82,6 +82,7 @@ add_library(glim SHARED
   # odometry
   src/glim/odometry/callbacks.cpp
   src/glim/odometry/estimation_frame.cpp
+  src/glim/odometry/scan_geometry.cpp
   src/glim/odometry/initial_state_estimation.cpp
   src/glim/odometry/loose_initial_state_estimation.cpp
   src/glim/odometry/robust_initial_state_estimation.cpp
