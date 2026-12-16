@@ -1,6 +1,9 @@
 #include <glim/mapping/sub_map.hpp>
+#include <glim/odometry/scan_geometry.hpp>
 #include <glim/util/checked_output.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -14,6 +17,52 @@
 #include <gtsam_points/util/covariance_estimation.hpp>
 
 namespace glim {
+namespace {
+// One record per data.txt frame, including scans with no usable normals.
+// Keep the version in the filename so older readers can ignore this sidecar.
+constexpr const char* geometry_file = "/scan_geometry_v1.bin";
+static_assert(sizeof(ScanGeometry::Upper) == 21 * sizeof(float));
+
+void save_geometry(const std::string& path, const std::vector<EstimationFrame::ConstPtr>& frames, std::ostream& metadata) {
+  const auto recorded = std::count_if(frames.begin(), frames.end(), [](const EstimationFrame::ConstPtr& frame) {
+    return frame->get_custom_data<ScanGeometry>(ScanGeometry::key) != nullptr;
+  });
+  if (!recorded || recorded != frames.size()) {
+    if (recorded) spdlog::warn("Skipping incomplete scan geometry in {}", path);
+    boost::filesystem::remove(path);  // Saving a legacy map over a previously used directory.
+    return;
+  }
+  std::ofstream out(path, std::ios::binary);
+  for (size_t i = 0; i < frames.size(); ++i) {
+    const auto* geometry = frames[i]->get_custom_data<ScanGeometry>(ScanGeometry::key);
+    out.write(reinterpret_cast<const char*>(geometry->upper.data()), sizeof(geometry->upper));
+    // Optional metadata keeps the v1 matrix records readable by older viewers.
+    if (geometry->after_empty_scan) metadata << "empty_scan_before: " << i << '\n';
+  }
+  close_checked(out, path);
+}
+
+std::vector<std::shared_ptr<ScanGeometry>> load_geometry(const std::string& path, int count) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in || count <= 0) return {};
+  const auto bytes = std::streamoff(count) * std::streamoff(sizeof(ScanGeometry::Upper));
+  if (in.tellg() == bytes) {
+    std::vector<std::shared_ptr<ScanGeometry>> scans;
+    scans.reserve(count);
+    in.seekg(0);
+    for (int i = 0; i < count; ++i) {
+      auto scan = std::make_shared<ScanGeometry>();
+      auto& upper = scan->upper;
+      if (!in.read(reinterpret_cast<char*>(upper.data()), sizeof(upper)) ||
+          !std::all_of(upper.begin(), upper.end(), [](float x) { return std::isfinite(x); })) break;
+      scans.push_back(std::move(scan));
+    }
+    if (scans.size() == count) return scans;
+  }
+  spdlog::warn("Ignoring invalid scan geometry in {}", path);
+  return {};
+}
+}  // namespace
 
 SubMap::EndpointVelocities SubMap::endpoint_velocities_in_origin() const {
   if (local_endpoint_velocities) {
@@ -82,6 +131,7 @@ void SubMap::save(const std::string& path) const {
     }
   }
 
+  save_geometry(path + geometry_file, frames, ofs);
   close_checked(ofs, path + "/data.txt");
   close_checked(ofs_imu_rate, path + "/imu_rate.txt");
   frame->save_compact(path);
@@ -143,6 +193,7 @@ SubMap::Ptr SubMap::load(const std::string& path) {
 
   int num_frames;
   ifs >> token >> num_frames;
+  const auto geometry = load_geometry(path + geometry_file, num_frames);
 
   for (int i = 0; i < num_frames; i++) {
     int id;
@@ -169,6 +220,7 @@ SubMap::Ptr SubMap::load(const std::string& path) {
     frame->v_world_imu = v_world_imu;
     frame->imu_bias = imu_bias;
     frame->frame_id = static_cast<FrameID>(frame_id);
+    if (!geometry.empty()) frame->custom_data[ScanGeometry::key] = geometry[i];
 
     EstimationFrame::Ptr odom_frame(new EstimationFrame);
     *odom_frame = *frame;
@@ -185,7 +237,10 @@ SubMap::Ptr SubMap::load(const std::string& path) {
     if (!(field >> token)) {
       continue;
     }
-    if (token == "endpoint_velocities_in_origin:") {
+    if (token == "empty_scan_before:") {
+      size_t index;
+      if (field >> index && index < geometry.size()) geometry[index]->after_empty_scan = true;
+    } else if (token == "endpoint_velocities_in_origin:") {
       const auto left = read_matrix<3, 1>(field);
       const auto right = read_matrix<3, 1>(field);
       if (field && left.allFinite() && right.allFinite()) {

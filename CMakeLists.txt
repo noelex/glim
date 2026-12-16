@@ -98,6 +98,7 @@ add_library(glim SHARED
   # mapping
   src/glim/mapping/callbacks.cpp
   src/glim/mapping/sub_map.cpp
+  src/glim/mapping/geometry_history.cpp
   src/glim/mapping/map_export.cpp
   src/glim/mapping/pose3_gauge_factor.cpp
   src/glim/mapping/sub_mapping_base.cpp
@@ -298,6 +299,8 @@ if(DEFINED ENV{ROS_VERSION})
       find_package(ament_cmake_gtest REQUIRED)
       ament_add_gtest(loop_detection_test test/loop_detection_test.cpp)
       target_link_libraries(loop_detection_test glim)
+      ament_add_gtest(scan_geometry_test test/scan_geometry_test.cpp)
+      target_link_libraries(scan_geometry_test glim)
       ament_add_gtest(submap_convergence_test test/submap_convergence_test.cpp)
       target_include_directories(submap_convergence_test PRIVATE src/glim/mapping)
       target_link_libraries(submap_convergence_test gtsam)

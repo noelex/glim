@@ -1,4 +1,5 @@
 #include <glim/odometry/estimation_frame.hpp>
+#include <glim/odometry/scan_geometry.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -29,6 +30,9 @@ EstimationFrame::Ptr EstimationFrame::clone_wo_points() const {
   cloned->frame.reset();
   cloned->voxelmaps.clear();
   cloned->custom_data.clear();
+  // The local and global mappers both compact frames before archiving.
+  const auto geometry = custom_data.find(ScanGeometry::key);
+  if (geometry != custom_data.end()) cloned->custom_data.insert(*geometry);
   return cloned;
 }
 
