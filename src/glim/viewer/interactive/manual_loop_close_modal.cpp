@@ -110,7 +110,9 @@ void ManualLoopCloseModal::set_target(const gtsam::Key target_key, const gtsam_p
   this->target_drawable = std::make_shared<glk::PointCloudBuffer>(this->target->points, this->target->size());
 }
 
-void ManualLoopCloseModal::set_source(const gtsam::Key source_key, const gtsam_points::PointCloud::ConstPtr& source, const Eigen::Isometry3d& source_pose) {
+void ManualLoopCloseModal::set_source(const gtsam::Key source_key, const gtsam_points::PointCloud::ConstPtr& source, const Eigen::Isometry3d& source_pose,
+                                      const std::optional<Eigen::Isometry3d>& target_from_source) {
+  initial_alignment = target_from_source;
   this->source_key = source_key;
   this->source_pose = source_pose;
   this->source = gtsam_points::PointCloudCPU::clone(*source);
@@ -144,6 +146,8 @@ void ManualLoopCloseModal::set_submaps(const std::vector<SubMap::ConstPtr>& targ
 }
 
 void ManualLoopCloseModal::clear() {
+  request_to_open = false;
+  initial_alignment.reset();
   target_key = -1;
   source_key = -1;
   target = nullptr;
@@ -167,16 +171,16 @@ gtsam::NonlinearFactor::shared_ptr ManualLoopCloseModal::run() {
 
   if (request_to_open && target && source) {
     // Setup for submap vs submap loop closure
-    Eigen::Isometry3d init_T_target_source = Eigen::Isometry3d::Identity();
-
     Eigen::Isometry3d R_world_target = Eigen::Isometry3d::Identity();
     R_world_target.linear() = target_pose.linear();
 
     Eigen::Isometry3d R_world_source = Eigen::Isometry3d::Identity();
     R_world_source.linear() = source_pose.linear();
 
-    init_T_target_source.translation() = (R_world_target * target_pose.inverse() * source_pose * R_world_source.inverse()).translation();
-    model_control->set_model_matrix(init_T_target_source);
+    // Both drawables have already been rotated into world axes. This
+    // converts a local registration exactly inversely to create_factor().
+    const auto relative = initial_alignment.value_or(target_pose.inverse() * source_pose);
+    model_control->set_model_matrix(R_world_target * relative * R_world_source.inverse());
 
     // Open the manual loop close modal
     ImGui::OpenPopup("manual loop close");

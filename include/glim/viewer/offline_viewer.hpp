@@ -12,6 +12,7 @@ class ProgressInterface;
 }  // namespace guik
 
 namespace glim {
+class LoopPanel;
 
 class OfflineViewer : public InteractiveViewer {
 public:
@@ -24,7 +25,7 @@ private:
   void draw_continuous_optimization(bool graph_editing) override;
   void draw_refinement_controls() override;
 
-  void main_menu();
+  void main_menu(LoopPanel& loops);
 
   std::shared_ptr<GlobalMapping> load_map(guik::ProgressInterface& progress, const std::string& path, std::shared_ptr<GlobalMapping> global_mapping);
   bool save_map(guik::ProgressInterface& progress, const std::string& path);

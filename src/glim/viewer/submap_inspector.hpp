@@ -43,6 +43,7 @@ public:
   std::vector<SubmapRange> prune_ranges() const;
   bool pruning_open = false;
 
+  std::size_t graph_revision = 0;
   bool offline = false;
   bool popup_requested = false;
   bool isolated = false;

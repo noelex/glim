@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <spdlog/spdlog.h>
 #include <glim/mapping/sub_map.hpp>
 #include <gtsam/nonlinear/NonlinearFactor.h>
@@ -31,7 +32,8 @@ public:
   bool is_source_set() const;
 
   void set_target(const gtsam::Key target_key, const gtsam_points::PointCloud::ConstPtr& target, const Eigen::Isometry3d& target_pose);
-  void set_source(const gtsam::Key source_key, const gtsam_points::PointCloud::ConstPtr& source, const Eigen::Isometry3d& source_pose);
+  void set_source(const gtsam::Key source_key, const gtsam_points::PointCloud::ConstPtr& source, const Eigen::Isometry3d& source_pose,
+                  const std::optional<Eigen::Isometry3d>& target_from_source = std::nullopt);
 
   void set_submaps(const std::vector<SubMap::ConstPtr>& target_submaps, const std::vector<SubMap::ConstPtr>& source_submaps);
 
@@ -89,6 +91,7 @@ private:
   gtsam::Key target_key;
   gtsam::Key source_key;
 
+  std::optional<Eigen::Isometry3d> initial_alignment;
   Eigen::Isometry3d target_pose;  // Target pose in world frame
   Eigen::Isometry3d source_pose;  // Source pose in world frame
 

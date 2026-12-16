@@ -738,6 +738,7 @@ void InteractiveViewer::globalmap_on_update_submaps(const std::vector<SubMap::Pt
   std::transform(updated_submaps.begin(), updated_submaps.end(), poses.begin(), [](const SubMap::ConstPtr& submap) { return submap->T_world_origin; });
 
   invoke([this, poses] {
+    ++inspector->graph_revision;
     for (int i = 0; i < std::min(submaps.size(), poses.size()); i++) {
       submap_poses[i] = poses[i];
     }
@@ -752,6 +753,7 @@ void InteractiveViewer::globalmap_on_smoother_update(gtsam_points::ISAM2Ext& isa
   if (new_factors.empty() && new_values.empty()) return;
   const auto inserted_factors = extract_display_factors(new_factors);
   invoke([this, inserted_factors] {
+    ++inspector->graph_revision;
     global_factors.insert(global_factors.end(), inserted_factors.begin(), inserted_factors.end());
     inspector->invalidate_pruning_preview();
   });
@@ -770,6 +772,7 @@ void InteractiveViewer::globalmap_on_graph_edit_state_changed(GraphEditState sta
   needs_session_merge = state == GraphEditState::SESSION_MERGE_PENDING;
 
   invoke([this, state, previous, pruned_mask] {
+    ++inspector->graph_revision;
     inspector->invalidate_pruning_preview();
     unavailable_submap_mask = pruned_mask;
     inspector->map_changed();

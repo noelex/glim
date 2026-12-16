@@ -1,5 +1,7 @@
 #include <glim/viewer/offline_viewer.hpp>
 #include "submap_inspector.hpp"
+#include "loop_panel.hpp"
+#include <gtsam/inference/Symbol.h>
 #include <glim/viewer/interactive/manual_loop_close_modal.hpp>
 
 #include <utility>
@@ -34,7 +36,7 @@ OfflineViewer::~OfflineViewer() {}
 void OfflineViewer::setup_ui() {
   inspector->offline = true;
   auto viewer = guik::LightViewer::instance();
-  viewer->register_ui_callback("main_menu", [this] { main_menu(); });
+  viewer->register_ui_callback("main_menu", [this, loops = std::make_shared<LoopPanel>()] { main_menu(*loops); });
 
   progress_modal.reset(new guik::ProgressModal("offline_viewer_progress"));
 
@@ -90,7 +92,7 @@ void OfflineViewer::draw_refinement_controls() {
   }
 }
 
-void OfflineViewer::main_menu() {
+void OfflineViewer::main_menu(LoopPanel& loops) {
   bool start_open_map = false || !init_map_path.empty();
   bool start_close_map = false;
   bool start_save_map = false;
@@ -136,6 +138,7 @@ void OfflineViewer::main_menu() {
       ImGui::EndMenu();
     }
 
+    if (async_global_mapping) loops.menu();
     ImGui::EndMainMenuBar();
   }
 
@@ -297,10 +300,26 @@ void OfflineViewer::main_menu() {
     request_to_terminate = true;
   }
 
+  if (async_global_mapping && !start_close_map && !request_to_terminate) {
+    const bool busy = graph_editing || progress_modal->is_running() ||
+                      async_global_mapping->optimization_phase() != GlobalMapping::OptimizationPhase::STOPPED;
+    loops.update(*async_global_mapping, inspector->graph_revision, min_overlap, busy);
+    if (const auto match = loops.draw()) {
+      using gtsam::symbol_shorthand::X;
+      const int a = match->target, b = match->source;
+      if (!busy && a < submaps.size() && b < submaps.size() && !is_unavailable_submap(a) && !is_unavailable_submap(b)) {
+        manual_loop_close_modal->clear();
+        manual_loop_close_modal->set_target(X(a), submaps[a]->frame, submap_poses[a]);
+        manual_loop_close_modal->set_source(X(b), submaps[b]->frame, submap_poses[b], match->target_from_source);
+      }
+    }
+  }
+
   // close map
   if (start_close_map) {
     if (async_global_mapping) {
       logger->info("Closing map");
+      loops.reset();
       refinement_enabled = false;
       registration_notice_until = 0;
       async_global_mapping->join();
