@@ -1,5 +1,6 @@
 #include "submap_inspector.hpp"
 #include "gravity_overlay.hpp"
+#include "geometry_style.hpp"
 
 #include <charconv>
 #include <cstdio>
@@ -41,6 +42,10 @@ void SubmapInspector::tooltip(int id, bool show_candidates) const {
       ImGui::Text("Session %d   %zu frame%s", rec + 1, frames.size(), frames.size() == 1 ? "" : "s");
       ImGui::Text("%s - %s  (%.1f s)", elapsed(t0 - start).c_str(), elapsed(t1 - start).c_str(), t1 - t0);
       if (!selectable(id)) ImGui::TextDisabled("Hidden");
+      if (id < geometry.submap_peaks.size() && geometry.submap_peaks[id] != GeometryState::Normal) {
+        const auto peak = geometry.submap_peaks[id];
+        ImGui::TextColored(geometry_color(peak), "%s", geometry_label(peak));
+      }
       if (auto sample = gravity::observation(*v.submaps[id])) gravity::details(*sample, v.submap_poses[id].linear());
       else ImGui::TextDisabled("Gravity unavailable");
     }
@@ -142,18 +147,25 @@ void SubmapInspector::timeline() {
     return tint(color(id));
   };
 
-  // At most one fill per screen column, preserving a pruned interval even when narrower than one pixel.
+  const auto warning = [&](int id) {
+    return id < geometry.submap_peaks.size() && selectable(id) ? geometry.submap_peaks[id] : GeometryState::Normal;
+  };
+  // Keep the session and pruning colors visible alongside the warning stripe.
   for (int x = 0; x < int(m.width); ++x) {
     const int first = std::min(m.end - 1, m.first + int(x / scale));
     const int end = std::min(m.end, m.first + int(std::ceil((x + 1) / scale)));
     ImU32 c = cell_color(first);
+    auto peak = GeometryState::Normal;
     for (int id = first; id < end; ++id) {
+      peak = std::max(peak, warning(id));
       if (v.is_unavailable_submap(id)) {
         c = dark;
-        break;
       }
     }
     draw->AddRectFilled({bar.x + x, bar.y}, {bar.x + x + 1, bar.y + over_h}, c);
+    if (peak != GeometryState::Normal) {
+      draw->AddRectFilled({bar.x + x, bar.y + over_h * 0.55f}, {bar.x + x + 1, bar.y + over_h}, ImGui::ColorConvertFloat4ToU32(geometry_color(peak)));
+    }
   }
   for (const auto& session : sessions) {
     if (session.first > m.first && m.contains(session.first)) {
@@ -206,6 +218,9 @@ void SubmapInspector::timeline() {
     const bool selected = id == m.selected;
     const ImU32 c = selected ? magenta : id == hover ? hover_color : cell_color(id);
     draw->AddRectFilled({x, detail.y}, {x + m.pitch - 1, detail.y + 10}, c);
+    if (const auto peak = warning(id); peak != GeometryState::Normal) {
+      draw->AddRectFilled({x, detail.y + 5}, {x + m.pitch - 1, detail.y + 11}, ImGui::ColorConvertFloat4ToU32(geometry_color(peak)));
+    }
     if (pruned) {
       for (float px = x; px + 3 < x + m.pitch; px += 5) draw->AddLine({px, detail.y + 10}, {px + 3, detail.y}, dark);
     }

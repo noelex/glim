@@ -5,6 +5,7 @@
 #include <array>
 #include <future>
 #include <glim/mapping/graph_edit.hpp>
+#include <glim/mapping/geometry_history.hpp>
 #include <string>
 #include <Eigen/Geometry>
 #include <imgui.h>
@@ -31,6 +32,8 @@ public:
   Eigen::Vector4f color(int id) const;
   void style_cloud(int id);
   void sync_highlight();
+  void geometry_menu();
+  void geometry_panel();
 
   void pruning_controls();
   void pruning_menu(int id);
@@ -59,6 +62,8 @@ private:
   void select(int id, Scroll scroll = Scroll::Center);
   void jump(int id);
   void focus(int id);
+  Eigen::Vector3f focus_position(int id) const;
+  void draw_geometry(const inspector::Projection& projection) const;
   void timeline();
   void pruning_window();
   void pruning_changed();
@@ -71,6 +76,9 @@ private:
   void update_highlight(int id, bool isolate);
 
   InteractiveViewer& v;
+  GeometryHistory geometry;
+  bool geometry_open = false;
+  int geometry_selection = -1;
   int highlighted = -1;
   std::vector<SubmapRange> sessions;
   std::vector<int> recording;

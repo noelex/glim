@@ -191,6 +191,7 @@ if(BUILD_WITH_VIEWER)
     src/glim/viewer/interactive_viewer.cpp
     src/glim/viewer/submap_inspector.cpp
     src/glim/viewer/submap_timeline.cpp
+    src/glim/viewer/geometry_panel.cpp
     src/glim/viewer/submap_pruning.cpp
     src/glim/viewer/interactive/manual_loop_close_modal.cpp
     src/glim/viewer/interactive/bundle_adjustment_modal.cpp

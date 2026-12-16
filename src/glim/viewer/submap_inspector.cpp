@@ -70,6 +70,9 @@ void SubmapInspector::register_ui() {
 }
 
 void SubmapInspector::reset() {
+  geometry = {};
+  geometry_open = false;
+  geometry_selection = -1;
   camera_target = highlighted = -1;
   isolated = false;
   maps = {};
@@ -113,6 +116,10 @@ void SubmapInspector::invalidate_hover() {
 }
 
 void SubmapInspector::map_changed() {
+  if (offline && recording.size() == v.submaps.size()) {
+    geometry = analyze_geometry(v.submaps, v.unavailable_submap_mask, recording);
+    geometry_selection = -1;
+  }
   const int count = v.submaps.size();
   int split = count;
   if (v.current_graph_edit_state == GraphEditState::SESSION_MERGE_PENDING) {
@@ -161,6 +168,7 @@ bool SubmapInspector::selectable(int id) const {
 
 void SubmapInspector::switch_map(int map) {
   if (active_map == map) return;
+  geometry_selection = -1;
   active_map = map;
   message.clear();
   invalidate_hover();
@@ -179,6 +187,7 @@ void SubmapInspector::select(int id, Scroll scroll) {
   if (id >= 0 && !selectable(id)) return;
   auto& m = current();
   if (m.selected != id) {
+    geometry_selection = -1;
     m.selected = id;
     selected_candidates = {};
     sync_input();
@@ -215,6 +224,8 @@ void SubmapInspector::jump(int id) {
 
 void SubmapInspector::focus(int id) {
   if (!selectable(id)) return;
+  // Explicit focus always targets the submap, even after locating a scan in it.
+  geometry_selection = -1;
   auto camera = guik::viewer()->get_camera_control();
   // Recover the current orbit center (including manual panning) without changing distance or rotation.
   const Eigen::Matrix4f before = camera->view_matrix();
@@ -229,7 +240,7 @@ void SubmapInspector::focus(int id) {
 
 void SubmapInspector::poses_changed() {
   if (offline && selectable(current().selected) && camera_target < 0) {
-    guik::viewer()->lookat(v.submap_poses[current().selected].translation());
+    guik::viewer()->lookat(focus_position(current().selected));
   }
 }
 
@@ -464,6 +475,8 @@ void SubmapInspector::draw_markers(const inspector::Projection& projection) {
     }
   }
 
+  if (geometry_selection >= 0) draw_geometry(projection);
+
   // Draw the metric sphere silhouettes over the cloud so neither occlusion nor tiny
   // markers prevent selection. This also leaves Ctrl-picking free of marker geometry.
   const auto draw_marker = [&](const inspector::Marker& m) {
@@ -515,7 +528,7 @@ void SubmapInspector::draw() {
     if (current().selected >= 0 && !selectable(current().selected)) select(-1);
     if (selectable(camera_target)) {
       const float t = std::clamp(float((ImGui::GetTime() - camera_since) / 0.22), 0.0f, 1.0f);
-      const Eigen::Vector3f target = v.submap_poses[camera_target].translation().cast<float>();
+      const Eigen::Vector3f target = focus_position(camera_target);
       viewer->lookat((camera_start + t * t * (3 - 2 * t) * (target - camera_start)).eval());
       if (t >= 1) camera_target = -1;
     }

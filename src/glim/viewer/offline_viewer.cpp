@@ -138,7 +138,10 @@ void OfflineViewer::main_menu(LoopPanel& loops) {
       ImGui::EndMenu();
     }
 
-    if (async_global_mapping) loops.menu();
+    if (async_global_mapping) {
+      loops.menu();
+      inspector->geometry_menu();
+    }
     ImGui::EndMainMenuBar();
   }
 
@@ -301,6 +304,7 @@ void OfflineViewer::main_menu(LoopPanel& loops) {
   }
 
   if (async_global_mapping && !start_close_map && !request_to_terminate) {
+    inspector->geometry_panel();
     const bool busy = graph_editing || progress_modal->is_running() ||
                       async_global_mapping->optimization_phase() != GlobalMapping::OptimizationPhase::STOPPED;
     loops.update(*async_global_mapping, inspector->graph_revision, min_overlap, busy);
