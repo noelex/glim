@@ -2,6 +2,7 @@
 
 #include "gravity_overlay.hpp"
 #include <glim/mapping/mapping_metrics.hpp>
+#include <glim/odometry/scan_geometry.hpp>
 #include <glim/viewer/live_mapping_viewer.hpp>
 
 #include <deque>
@@ -113,6 +114,8 @@ private:
   void inclinometer();
   void arrows();
   StandardViewer& viewer;
+  std::optional<GeometryMonitor> geometry;
+  int geometry_callback;
   bool show_gravity = false;
   bool gravity_enabled = false;
   bool feedback_enabled = false;

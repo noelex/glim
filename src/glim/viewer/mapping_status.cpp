@@ -1,8 +1,10 @@
 #include "mapping_status.hpp"
+#include "geometry_style.hpp"
 
 #include <numeric>
 #include <fmt/format.h>
 #include <glim/util/config.hpp>
+#include <glim/odometry/callbacks.hpp>
 #include <glim/viewer/standard_viewer.hpp>
 #include <guik/viewer/light_viewer.hpp>
 #include <imgui.h>
@@ -20,6 +22,14 @@ MappingStatus::MappingStatus(StandardViewer& owner) : viewer(owner) {
     feedback_enabled = odom.param<bool>("odometry_estimation", "enable_submap_gravity_feedback").value_or(true);
   }
   odom_callback = M::on_odometry.add([this](double ms) { viewer.invoke([this, ms] { history.odometry.add(ms); }); });
+  geometry_callback = OdometryEstimationCallbacks::on_new_frame.add([this](const EstimationFrame::ConstPtr& frame) {
+    if (const auto* data = frame->get_custom_data<ScanGeometry>(ScanGeometry::key)) {
+      viewer.invoke([this, stamp = frame->stamp, scan = *data] {
+        if (!geometry) geometry.emplace();
+        geometry->update(stamp, scan);
+      });
+    }
+  });
   feedback_callback = M::on_feedback.add([this](bool active) { viewer.invoke([this, active] { feedback_active = active; }); });
   local_callback = M::on_local.add([this](const M::Local& sample) {
     viewer.invoke([this, sample] {
@@ -36,6 +46,7 @@ MappingStatus::MappingStatus(StandardViewer& owner) : viewer(owner) {
 }
 
 MappingStatus::~MappingStatus() {
+  OdometryEstimationCallbacks::on_new_frame.remove(geometry_callback);
   MappingMetrics::on_odometry.remove(odom_callback);
   MappingMetrics::on_feedback.remove(feedback_callback);
   MappingMetrics::on_local.remove(local_callback);
@@ -257,6 +268,21 @@ void MappingStatus::arrows() {
 void MappingStatus::draw(State state, bool show_submaps) {
   const float unit = ImGui::GetFontSize();
   const auto size = ImGui::GetIO().DisplaySize;
+  const bool monitor = geometry && (state == State::Mapping || state == State::Replay) && viewer.stop_reason.empty();
+  if (monitor && geometry->state() != GeometryState::Normal) {
+    const auto color = geometry_color(geometry->state());
+    ImGui::SetNextWindowPos({size.x * 0.5f, unit * 0.6f}, ImGuiCond_Always, {0.5f, 0});
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.09f, 0.10f, 0.12f, 0.95f));
+    ImGui::PushStyleColor(ImGuiCol_Border, color);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {unit, 0.6f * unit});
+    ImGui::Begin("##geometry_warning", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs |
+                   ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::TextColored(color, "%s   |   %.1f s", geometry_label(geometry->state()), geometry->duration());
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+  }
   ImGui::SetNextWindowPos({size.x - unit, 2 * unit}, ImGuiCond_Always, {1, 0});
   ImGui::SetNextWindowSizeConstraints({21 * unit, 0}, {FLT_MAX, std::max(10 * unit, size.y - 3 * unit)});
   ImGui::SetNextWindowBgAlpha(0.89f);
@@ -276,6 +302,11 @@ void MappingStatus::draw(State state, bool show_submaps) {
       } else ImGui::Text("Elapsed   %s", t.c_str());
     }
     if (state == State::Ready) ImGui::TextDisabled("Close viewer to save");
+    if (monitor) {
+      ImGui::TextUnformatted("Geometry");
+      ImGui::SameLine();
+      ImGui::TextColored(geometry_color(geometry->state()), "%s", geometry_label(geometry->state()));
+    }
     if (viewer.capacity) {
       ImGui::Separator();
       viewer.mapping_capacity_ui();
