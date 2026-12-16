@@ -248,6 +248,14 @@ else()
   )
 endif()
 
+add_executable(detect_loops src/glim/tools/detect_loops.cpp)
+target_link_libraries(detect_loops glim)
+if("$ENV{ROS_VERSION}" STREQUAL "2")
+  install(TARGETS detect_loops RUNTIME DESTINATION lib/glim)
+else()
+  install(TARGETS detect_loops RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(TARGETS ${glim_LIBRARIES}
   EXPORT glim-targets

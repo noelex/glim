@@ -1,6 +1,8 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <unordered_set>
 
 namespace glim {
 
@@ -39,6 +41,9 @@ public:
    * @param so_name  Dynamic library name
    */
   static void export_classes(const std::string& so_name);
+
+  /// Register archived factor types without starting the live extension modules.
+  static void export_map_classes(const std::string& ros_config_path, std::unordered_set<std::string>& imported);
 };
 
 }  // namespace glim

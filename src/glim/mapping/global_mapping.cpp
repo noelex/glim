@@ -1359,6 +1359,23 @@ bool GlobalMapping::load(const std::string& path) {
     return false;
   }
 
+  // A failed read can leave a valid-looking prefix of the graph. Read both
+  // archives before adding any submaps to the current session.
+  const auto read_archive = [&](const std::string& file, auto& data) {
+    try {
+      if (gtsam::deserializeFromBinaryFile(file, data)) return true;
+      logger->error("Failed to open {}", file);
+    } catch (const std::exception& e) {
+      logger->error("Failed to deserialize {}: {}", file, e.what());
+    }
+    return false;
+  };
+  gtsam::NonlinearFactorGraph loaded_graph;
+  gtsam::Values loaded_values;
+  if (!read_archive(path + "/graph.bin", loaded_graph) || !read_archive(path + "/values.bin", loaded_values)) {
+    return false;
+  }
+
   const int start_from_frame_id = submaps.size();
   const int num_submaps = metadata.num_submaps;
   const auto& matching_cost_factors = metadata.matching_cost_factors;
@@ -1418,33 +1435,8 @@ bool GlobalMapping::load(const std::string& path) {
   }
   rebuild_pruned_mask();
 
-  gtsam::Values values, loaded_values;
-  gtsam::NonlinearFactorGraph graph, loaded_graph;
-  bool needs_recover = false;
-
-  logger->info("deserializing factor graph");
-  try {
-    gtsam::deserializeFromBinaryFile(path + "/graph.bin", loaded_graph);
-  } catch (boost::archive::archive_exception e) {
-    logger->error("failed to deserialize factor graph!!");
-    logger->error(e.what());
-  } catch (std::exception& e) {
-    logger->error("failed to deserialize factor graph!!");
-    logger->error(e.what());
-    needs_recover = true;
-  }
-
-  logger->info("deserializing values");
-  try {
-    gtsam::deserializeFromBinaryFile(path + "/values.bin", loaded_values);
-  } catch (boost::archive::archive_exception e) {
-    logger->error("failed to deserialize values!!");
-    logger->error(e.what());
-  } catch (std::exception& e) {
-    logger->error("failed to deserialize values!!");
-    logger->error(e.what());
-    needs_recover = true;
-  }
+  gtsam::Values values;
+  gtsam::NonlinearFactorGraph graph;
 
   // remap keys in graph and values if dump previously loaded
   if (start_from_frame_id > 0) {
@@ -1511,10 +1503,6 @@ bool GlobalMapping::load(const std::string& path) {
   graph.erase(remove_loc, graph.end());
   if (graph.size() != num_factors_before) {
     logger->warn("removed {} invalid factors", num_factors_before - graph.size());
-    needs_recover = true;
-  }
-
-  if (needs_recover) {
     logger->warn("recovering factor graph");
     const auto recovered = recover_graph(graph, values, start_from_frame_id);
     logger->warn("add {} factors and {} values", recovered.first.size(), recovered.second.size());

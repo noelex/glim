@@ -231,21 +231,8 @@ void OfflineViewer::main_menu() {
         ros_config_path = config_dir + "/" + source.param<std::string>("global", "config_ros").value_or("config_ros.json");
       }
 
-      const Config config_ros(ros_config_path.empty() ? GlobalConfig::get_config_path("config_ros") : ros_config_path);
-      const std::vector<std::string> ext_module_names = config_ros.param<std::vector<std::string>>("glim_ros", "extension_modules", {});
-      for (const auto& name : ext_module_names) {
-        if (name.find("viewer") != std::string::npos || name.find("monitor") != std::string::npos) {
-          continue;
-        }
-        if (imported_shared_libs.count(name)) {
-          logger->debug("Extension module {} already loaded", name);
-          continue;
-        }
-
-        logger->info("Export classes from {}", name);
-        ExtensionModule::export_classes(name);
-        imported_shared_libs.insert(name);
-      }
+      if (ros_config_path.empty()) ros_config_path = GlobalConfig::get_config_path("config_ros");
+      ExtensionModule::export_map_classes(ros_config_path, imported_shared_libs);
 
       // if a map is already loaded, use existing map to load new map into
       std::shared_ptr<GlobalMapping> global_mapping;
