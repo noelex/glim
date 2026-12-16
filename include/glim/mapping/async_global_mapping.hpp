@@ -93,6 +93,7 @@ public:
 
   /// Queue a read-only preview alongside other graph edits.
   std::future<GraphConnectivity> preview_pruning(const std::vector<SubmapRange>& ranges);
+  std::future<std::shared_ptr<const LoopSnapshot>> loop_snapshot();
   void prune_submaps(const std::vector<SubmapRange>& ranges);
 
   /// Load the additional session under the same lock as ongoing optimization.

@@ -44,6 +44,7 @@
 #include <glim/mapping/callbacks.hpp>
 #include <glim/mapping/graph_edit.hpp>
 #include <glim/mapping/graph_metadata.hpp>
+#include <glim/mapping/loop_detection.hpp>
 #include <glim/mapping/pose3_gauge_factor.hpp>
 
 #ifdef GTSAM_USE_TBB
@@ -540,18 +541,9 @@ gtsam::NonlinearFactorGraph GlobalMapping::create_overlapping_factors(const gtsa
 
   std::unordered_set<Eigen::Vector3i, gtsam_points::Vector3iHash> existing_factor_pairs;
   for (const auto& factor : factors) {
-    if (!factor || factor->keys().size() != 2) {
-      continue;
-    }
-
-    gtsam::Symbol sym1(factor->keys()[0]);
-    gtsam::Symbol sym2(factor->keys()[1]);
-    if (sym1.chr() != 'x' || sym2.chr() != 'x') {
-      continue;
-    }
-
-    const int first = std::min(sym1.index(), sym2.index());
-    const int second = std::max(sym1.index(), sym2.index());
+    const auto edge = submap_registration_edge(factor.get());
+    if (!edge) continue;
+    const auto [first, second] = std::minmax(edge->target, edge->source);
     existing_factor_pairs.emplace(first, second, 0);
   }
 

@@ -22,6 +22,7 @@ struct ISAM2ResultExt;
 namespace glim {
 
 class IMUIntegration;
+struct LoopSnapshot;
 
 /**
  * @brief Global mapping parameters
@@ -102,6 +103,7 @@ public:
    */
   bool load(const std::string& path);
   const std::vector<RegistrationSession>& recordings() const { return registration_sessions; }
+  std::shared_ptr<const LoopSnapshot> loop_snapshot() const;
 
 private:
   void prepare_submap(const SubMap::Ptr& submap, const RegistrationParams& registration);

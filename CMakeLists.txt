@@ -106,6 +106,11 @@ add_library(glim SHARED
   src/glim/mapping/sub_mapping.cpp
   src/glim/mapping/sub_mapping_passthrough.cpp
   src/glim/mapping/graph_metadata.cpp
+  src/glim/mapping/loop_snapshot.cpp
+  src/glim/mapping/loop_registration.cpp
+  src/glim/mapping/loop_search.cpp
+  src/glim/mapping/loop_proposals.cpp
+  src/glim/mapping/loop_detection.cpp
   src/glim/mapping/graph_edit.cpp
   src/glim/mapping/global_mapping.cpp
   src/glim/mapping/global_mapping_pose_graph.cpp
@@ -281,6 +286,8 @@ if(DEFINED ENV{ROS_VERSION})
     find_package(ament_cmake REQUIRED)
     if(BUILD_TESTING)
       find_package(ament_cmake_gtest REQUIRED)
+      ament_add_gtest(loop_detection_test test/loop_detection_test.cpp)
+      target_link_libraries(loop_detection_test glim)
       ament_add_gtest(submap_convergence_test test/submap_convergence_test.cpp)
       target_include_directories(submap_convergence_test PRIVATE src/glim/mapping)
       target_link_libraries(submap_convergence_test gtsam)
