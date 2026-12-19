@@ -22,7 +22,7 @@ std::optional<Match> verify(const LoopSnapshot& map, const Hypothesis& h, const 
   const auto& a = map.nodes[h.target];
   const auto& b = map.nodes[h.source];
   const auto f = align(a, b, normals[h.target], normals[h.source], h.initial, search);
-  if (search.cancel || f.fraction < 0.12 || f.structural_fraction < 0.03) return {};
+  if (search.cancel || !f.has_geometric_support()) return {};
   Pose reverse = h.initial.inverse();
   reverse.translation() += Eigen::Vector3d(0.05, -0.06, 0.07);
   const auto r = align(b, a, normals[h.source], normals[h.target], reverse, search);
@@ -39,7 +39,7 @@ std::optional<Match> verify(const LoopSnapshot& map, const Hypothesis& h, const 
   if (shift.head<2>().cwiseAbs().maxCoeff() > 15.5 || std::abs(shift.z()) > 30.5 ||
       std::abs(std::atan2(rotation(1, 0), rotation(0, 0))) > 11.0 * M_PI / 180.0) return {};
   const double tilt = rotation(2, 2);
-  if (search.cancel || fraction < 0.12 || structural < 0.03 || rms > 0.10 || condition < 0.04 ||
+  if (search.cancel || !r.has_geometric_support() ||
       distance > 0.35 || angle > 0.035 || (f.transform.translation() - h.initial.translation()).norm() > 2.0 ||
       tilt < std::cos(0.08)) return {};
   // In ground-heavy scans require another independently registered pair

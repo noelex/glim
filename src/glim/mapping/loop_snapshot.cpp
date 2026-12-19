@@ -1,4 +1,5 @@
 #include <glim/mapping/loop_detection.hpp>
+#include <glim/mapping/temporary_between_factor.hpp>
 #include <glim/mapping/async_global_mapping.hpp>
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/slam/BetweenFactor.h>
@@ -14,6 +15,8 @@ namespace glim {
 
 std::optional<LoopSnapshot::Edge> submap_registration_edge(const gtsam::NonlinearFactor* factor) {
   if (!factor || factor->keys().size() != 2) return {};
+  // Let Find add a registration across a merge. Manual loops still cover their pair.
+  if (dynamic_cast<const TemporaryBetweenFactor*>(factor)) return {};
   const gtsam::Symbol a(factor->keys()[0]), b(factor->keys()[1]);
   if (a.chr() != 'x' || b.chr() != 'x') return {};
 

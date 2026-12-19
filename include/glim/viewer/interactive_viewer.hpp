@@ -150,6 +150,7 @@ protected:
   std::vector<SubMap::ConstPtr> submaps;
 
   // Factors
+  std::size_t temporary_factor_count = 0;
   std::vector<std::tuple<FactorType, std::uint64_t, std::uint64_t>> global_factors;
 
   // Logging

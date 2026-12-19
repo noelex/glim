@@ -20,17 +20,17 @@ Points normals(const gtsam_points::PointCloud& cloud) {
   return result;
 }
 
-// Trimmed GICP in local coordinates. Reserve every fourth source point
-// for an independent point-to-plane check after the last update.
-Alignment align(const Node& target, const Node& source, const Points& tn, const Points& sn, const Pose& initial, const LoopSearch& search) {
+// Trimmed GICP reserves every fourth point for verification. When validating
+// an existing pose, skip fitting entirely and check all points at that pose.
+static Alignment evaluate(const Node& target, const Node& source, const Points& tn, const Points& sn, const Pose& initial, const LoopSearch* search) {
   const auto& a = *target.cloud;
   const auto& b = *source.cloud;
   gtsam_points::KdTree tree(a.points, a.size());
   Alignment result{initial};
   auto& T = result.transform;
   constexpr int iterations = 22;
-  for (int k = 0; k <= iterations; ++k) {
-    if (search.cancel) return {};
+  for (int k = search ? 0 : iterations; k <= iterations; ++k) {
+    if (search && search->cancel) return {};
     const bool check = k == iterations;
     const int stride = k < 9 ? 7 : k < 16 ? 3 : 1;
     const double radius = k < 8 ? 1.2 : k < 15 ? 0.65 : check ? 0.25 : 0.35;
@@ -41,7 +41,7 @@ Alignment align(const Node& target, const Node& source, const Points& tn, const 
     int count = 0, structural = 0;
     double error = 0;
     for (size_t i = k % stride; i < b.size(); i += stride) {
-      if ((i % 4 == 3) != check) continue;
+      if (search && (i % 4 == 3) != check) continue;
       const Eigen::Vector3d p = T.linear() * b.points[i].head<3>();
       const Eigen::Vector4d query = (p + T.translation()).homogeneous();
       size_t j;
@@ -67,10 +67,11 @@ Alignment align(const Node& target, const Node& source, const Points& tn, const 
       H.noalias() += W * J;
       g.noalias() += W * r;
     }
-    if (count < 24) return {};
+    if (count < min_registration_inliers) return {};
     if (check) {
-      result.fraction = double(count) / (b.size() / 4);
-      result.structural_fraction = double(structural) / (b.size() / 4);
+      const auto samples = search ? b.size() / 4 : b.size();
+      result.fraction = double(count) / samples;
+      result.structural_fraction = double(structural) / samples;
       result.rms = std::sqrt(error / count);
       result.conditioning = support.selfadjointView<Eigen::Lower>().eigenvalues().minCoeff() / count;
       return result;
@@ -83,6 +84,15 @@ Alignment align(const Node& target, const Node& source, const Points& tn, const 
     if (k >= 17 && step.norm() < 1e-4) k = iterations - 1;
   }
   return {};
+}
+
+Alignment align(const Node& target, const Node& source, const Points& tn, const Points& sn, const Pose& initial, const LoopSearch& search) {
+  return evaluate(target, source, tn, sn, initial, &search);
+}
+
+Alignment check_alignment(const Node& target, const Node& source) {
+  const Pose relative = target.pose.inverse() * source.pose;
+  return evaluate(target, source, normals(*target.cloud), normals(*source.cloud), relative, nullptr);
 }
 
 }  // namespace glim::loops

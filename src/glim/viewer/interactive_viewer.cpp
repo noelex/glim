@@ -9,6 +9,7 @@
 #include <glim/mapping/sub_map.hpp>
 #include <glim/mapping/callbacks.hpp>
 #include <glim/mapping/graph_edit.hpp>
+#include <glim/mapping/temporary_between_factor.hpp>
 #include <glim/odometry/callbacks.hpp>
 #include <glim/util/concurrent_vector.hpp>
 #include <glim/util/config.hpp>
@@ -62,11 +63,13 @@ private:
   const SubmapInspector& inspector;
 };
 
-std::vector<std::tuple<InteractiveViewer::FactorType, std::uint64_t, std::uint64_t>> extract_display_factors(const gtsam::NonlinearFactorGraph& factors) {
+std::vector<std::tuple<InteractiveViewer::FactorType, std::uint64_t, std::uint64_t>> extract_display_factors(
+  const gtsam::NonlinearFactorGraph& factors, std::size_t& temporary_count) {
   std::vector<std::tuple<InteractiveViewer::FactorType, std::uint64_t, std::uint64_t>> display_factors;
 
   for (const auto& factor : factors) {
     if (dynamic_cast<gtsam::BetweenFactor<gtsam::Pose3>*>(factor.get())) {
+      if (dynamic_cast<const TemporaryBetweenFactor*>(factor.get())) ++temporary_count;
       display_factors.emplace_back(InteractiveViewer::FactorType::BETWEEN, factor->keys()[0], factor->keys()[1]);
     }
     if (dynamic_cast<gtsam_points::IntegratedMatchingCostFactor*>(factor.get())) {
@@ -353,6 +356,14 @@ void InteractiveViewer::drawable_selection() {
     GlobalMappingCallbacks::request_to_find_overlapping_submaps(min_overlap);
   }
   ImGui::EndDisabled();
+
+  if (temporary_factor_count) {
+    ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.2f, 1.0f), "Temporary merge constraints: %zu", temporary_factor_count);
+    ImGui::TextDisabled("Run Find overlapping submaps before saving.");
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("Connect the sessions through overlapping scans or manual loops. Find retries all temporary merges together.");
+    }
+  }
 
   ImGui::BeginDisabled(graph_editing);
   if (ImGui::Button("Recover graph") || show_note("Detect and fix corrupted graph.")) {
@@ -751,9 +762,11 @@ void InteractiveViewer::globalmap_on_update_submaps(const std::vector<SubMap::Pt
  */
 void InteractiveViewer::globalmap_on_smoother_update(gtsam_points::ISAM2Ext& isam2, gtsam::NonlinearFactorGraph& new_factors, gtsam::Values& new_values) {
   if (new_factors.empty() && new_values.empty()) return;
-  const auto inserted_factors = extract_display_factors(new_factors);
-  invoke([this, inserted_factors] {
+  std::size_t temporary = 0;
+  const auto inserted_factors = extract_display_factors(new_factors, temporary);
+  invoke([this, inserted_factors, temporary] {
     ++inspector->graph_revision;
+    temporary_factor_count += temporary;
     global_factors.insert(global_factors.end(), inserted_factors.begin(), inserted_factors.end());
     inspector->invalidate_pruning_preview();
   });
@@ -799,10 +812,11 @@ void InteractiveViewer::globalmap_on_candidate_graph_updated(const CandidateGrap
     orphaned_submap_ids.push_back(gtsam::Symbol(key).index());
   }
 
-  const auto factors = extract_display_factors(candidate.factors);
+  std::size_t temporary = 0;
+  const auto factors = extract_display_factors(candidate.factors, temporary);
   const std::size_t orphaned_subgraph_count = candidate.connectivity.orphaned_subgraph_count();
   const std::string diagnostic = candidate.diagnostic;
-  invoke([this, poses, orphaned_submap_ids, factors, orphaned_subgraph_count, diagnostic] {
+  invoke([this, poses, orphaned_submap_ids, factors, temporary, orphaned_subgraph_count, diagnostic] {
     inspector->invalidate_pruning_preview();
     for (const auto& [id, pose] : poses) {
       submap_poses[id] = pose;
@@ -812,6 +826,7 @@ void InteractiveViewer::globalmap_on_candidate_graph_updated(const CandidateGrap
       orphaned_submap_mask[id] = 1;
     }
     global_factors = factors;
+    temporary_factor_count = temporary;
     candidate_orphaned_subgraph_count = orphaned_subgraph_count;
     candidate_diagnostic = diagnostic;
     scene_dirty = true;
@@ -847,6 +862,7 @@ void InteractiveViewer::clear() {
   submaps.clear();
   submap_poses.clear();
   global_factors.clear();
+  temporary_factor_count = 0;
   unavailable_submap_mask.clear();
   current_graph_edit_state = GraphEditState::IDLE;
   needs_session_merge = false;

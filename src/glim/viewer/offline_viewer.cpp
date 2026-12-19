@@ -119,8 +119,11 @@ void OfflineViewer::main_menu(LoopPanel& loops) {
 
       if (ImGui::BeginMenu("Save")) {
         const bool output_enabled = async_global_mapping && !graph_editing;
-        if (ImGui::MenuItem("Save Map", nullptr, false, output_enabled)) {
+        if (ImGui::MenuItem("Save Map", nullptr, false, output_enabled && temporary_factor_count == 0)) {
           start_save_map = true;
+        }
+        if (temporary_factor_count && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+          ImGui::SetTooltip("Run Find overlapping submaps to remove all temporary merge constraints before saving.");
         }
         if (ImGui::MenuItem("Export Points", nullptr, false, output_enabled)) {
           start_export_map = true;

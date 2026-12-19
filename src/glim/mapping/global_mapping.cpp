@@ -1,10 +1,12 @@
 #include <glim/mapping/global_mapping.hpp>
 #include <glim/util/checked_output.hpp>
+#include "loop_registration.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -46,6 +48,7 @@
 #include <glim/mapping/graph_metadata.hpp>
 #include <glim/mapping/loop_detection.hpp>
 #include <glim/mapping/pose3_gauge_factor.hpp>
+#include <glim/mapping/temporary_between_factor.hpp>
 
 #ifdef GTSAM_USE_TBB
 #include <tbb/task_arena.h>
@@ -181,6 +184,65 @@ bool has_zero_inliers(const gtsam::NonlinearFactor& factor) {
     return gpu->num_inliers() == 0;
   }
 #endif
+  return false;
+}
+
+bool is_temporary_merge(const gtsam::NonlinearFactor::shared_ptr& factor) {
+  return dynamic_cast<const TemporaryBetweenFactor*>(factor.get()) != nullptr;
+}
+
+// A registration with no effective matches is still a graph edge to iSAM2.
+// Verify that the final poses are connected without relying on such bridges.
+bool has_merge_support(
+  const gtsam::NonlinearFactorGraph& graph,
+  const gtsam::Values& values,
+  const std::vector<SubMap::Ptr>& submaps,
+  const std::vector<gtsam_points::PointCloud::ConstPtr>& sampled) {
+  gtsam::NonlinearFactorGraph trusted;
+  std::map<std::pair<int, int>, gtsam_points::GaussianVoxelMap::ConstPtr> finest;
+  for (const auto& factor : graph) {
+    const auto edge = submap_registration_edge(factor.get());
+    if (!edge || !edge->voxels || submaps.at(edge->target)->session_id == submaps.at(edge->source)->session_id) {
+      // Keep each input map's internal constraints and permanent manual loops.
+      trusted.push_back(factor);
+      continue;
+    }
+    auto& level = finest[{edge->target, edge->source}];
+    if (!level || edge->voxels->voxel_resolution() < level->voxel_resolution()) level = edge->voxels;
+  }
+
+  const auto anchor = select_pose_gauge_anchor_key(find_pose_gauge_anchors(trusted));
+  const auto connectivity = analyze_graph_connectivity(values, trusted, anchor);
+  if (connectivity.all_poses_reachable()) return true;
+
+  // Join actual pose components, including paths through a third map. Only
+  // check expensive point geometry when an edge can connect two components.
+  std::vector<int> component(submaps.size(), -1);
+  for (int i = 0; i < connectivity.components.size(); ++i) {
+    for (const gtsam::Symbol key : connectivity.components[i]) {
+      if (key.chr() == 'x') component.at(key.index()) = i;
+    }
+  }
+  auto remaining = connectivity.pose_component_count;
+  const auto node = [&](int id) {
+    const auto& pose = values.at<gtsam::Pose3>(X(id));
+    return LoopSnapshot::Node{-1, Eigen::Isometry3d(pose.matrix()), submaps.at(id)->frame, sampled.at(id), {}};
+  };
+  for (const auto& [pair, level] : finest) {
+    const auto [a, b] = pair;
+    if (component[a] == component[b]) continue;
+    const auto target = node(a), source = node(b);
+    // The last solver step can cross voxel boundaries after linearization.
+    // Recount hits on the exact active level and sampled source at the estimate.
+    const auto size = source.sampled->size();
+    if (size < loops::min_registration_inliers) continue;
+    const double overlap = gtsam_points::overlap_auto(level, source.sampled, target.pose.inverse() * source.pose);
+    if (std::lround(overlap * size) < loops::min_registration_inliers) continue;
+    if (!loops::check_alignment(target, source).has_geometric_support()) continue;
+    if (--remaining == 1) return true;
+    const int from = component[b], to = component[a];
+    std::replace(component.begin(), component.end(), from, to);
+  }
   return false;
 }
 
@@ -515,22 +577,55 @@ void GlobalMapping::prepare_submap(const SubMap::Ptr& submap, const Registration
 }
 
 void GlobalMapping::find_overlapping_submaps(double min_overlap) {
+  find_overlapping_submaps(min_overlap, {});
+}
+
+std::optional<GlobalMapping::OptimizationPhase> GlobalMapping::find_overlapping_submaps(double min_overlap, const RefinementProgress& progress) {
   if (edit_state == GraphEditState::SESSION_MERGE_PENDING) {
     logger->warn("cannot find overlapping submaps before the pending session merge is created");
-    return;
+    return {};
   }
 
-  if (edit_state == GraphEditState::CANDIDATE_EDITING) {
-    auto factors = create_overlapping_factors(candidate->values, candidate->factors, min_overlap);
-    logger->info("new overlapping {} factors found", factors.size());
-    add_graph_factors(factors);
-    return;
-  }
-
-  const auto values = isam2->calculateEstimate();
-  auto factors = create_overlapping_factors(values, isam2->getFactorsUnsafe(), min_overlap);
+  auto factors = edit_state == GraphEditState::CANDIDATE_EDITING
+                   ? create_overlapping_factors(candidate->values, candidate->factors, min_overlap)
+                   : create_overlapping_factors(isam2->calculateEstimate(), isam2->getFactorsUnsafe(), min_overlap);
   logger->info("new overlapping {} factors found", factors.size());
   add_graph_factors(factors);
+
+  // Retry even without new overlaps: a manual loop may now connect the maps.
+  if (edit_state != GraphEditState::IDLE) return {};
+  const auto& graph = isam2->getFactorsUnsafe();
+  const auto count = std::count_if(graph.begin(), graph.end(), is_temporary_merge);
+  if (!count) return {};
+  if (!params.enable_optimization) {
+    logger->warn("Keeping {} temporary merge constraints (optimization disabled)", count);
+    return {};
+  }
+
+  CandidateGraph edited;
+  TrialISAM2Build trial;
+  OptimizationState state{Phase::INCREMENTAL};
+  try {
+    // Keep new overlaps on the live graph even if removing the merges fails.
+    edited.values = isam2->calculateEstimate();
+    edited.factors = copy_for_trial(graph);
+    auto& trial_factors = edited.factors;
+    trial_factors.erase(std::remove_if(trial_factors.begin(), trial_factors.end(), is_temporary_merge), trial_factors.end());
+    trial = optimize_registration_trial(edited, state, progress);
+    if (!has_merge_support(trial_factors, trial.estimate, submaps, subsampled_submaps)) {
+      throw std::runtime_error("insufficient fine registration support between sessions");
+    }
+  } catch (const std::exception& e) {
+    logger->warn("Keeping all {} temporary merge constraints: {}. Add loop closures or adjust alignment and retry Find overlapping submaps.", count, e.what());
+    return {};
+  }
+
+  apply_registration_trial(edited, std::move(trial));
+  logger->info("Removed all {} temporary merge constraints", count);
+  if (state.phase == Phase::LIMIT_REACHED) {
+    logger->warn("Merge applied without convergence after {} full checks", max_full_checks);
+  }
+  return state.phase;
 }
 
 gtsam::NonlinearFactorGraph GlobalMapping::create_overlapping_factors(const gtsam::Values& values, const gtsam::NonlinearFactorGraph& factors, double min_overlap) const {
@@ -641,6 +736,62 @@ void GlobalMapping::append_matching_costs(
   }
 }
 
+gtsam::NonlinearFactorGraph GlobalMapping::copy_for_trial(const gtsam::NonlinearFactorGraph& graph) const {
+  // Give the trial solver independent correspondence caches while keeping
+  // the map's GPU stream pool and the exact active VGICP levels.
+  GraphMetadata metadata;
+  gtsam::NonlinearFactorGraph factors;
+  collect_matching_costs(graph, submaps, factors, metadata, false);
+  for (auto& factor : factors) {
+    if (dynamic_cast<const gtsam_points::IntegratedGICPFactor*>(factor.get())) factor = factor->clone();
+  }
+  append_matching_costs(factors, metadata.matching_cost_factors, 0);
+  return factors;
+}
+
+TrialISAM2Build GlobalMapping::optimize_registration_trial(const CandidateGraph& edited, OptimizationState& state, const RefinementProgress& progress) const {
+  TrialISAM2Build trial;
+  constexpr int total = 1 + max_incremental_steps + max_full_checks;
+  const auto run_trial = [&] {
+    trial = build_trial_isam2(edited.factors, edited.values, create_isam2_params());
+    log_pose_change(*logger, false, edited.values, trial.estimate);
+    int step = 0;
+    while (state.running()) {
+      const bool verify = state.phase == Phase::VERIFY;
+      ++step;
+      if (progress) {
+        const auto label = verify ? "Full check " : "Incremental optimization ";
+        progress(step, total, label + std::to_string(state.steps_in_phase + 1) + "/" + std::to_string(verify ? max_full_checks : max_incremental_steps));
+      }
+      trial.update_result = verify ? trial.optimizer->update({}, {}, full_update_params()) : trial.optimizer->update();
+      auto next = trial.optimizer->calculateEstimate();
+      const auto change = log_pose_change(*logger, verify, trial.estimate, next);
+      trial.estimate = std::move(next);
+      state = advance_optimization(state, change);
+    }
+  };
+#ifdef GTSAM_USE_TBB
+  static_cast<tbb::task_arena*>(tbb_task_arena.get())->execute(run_trial);
+#else
+  run_trial();
+#endif
+  // The iteration limit only stops the solver. Both outcomes must still
+  // pass the same validity checks before the live graph can be replaced.
+  if (!trial.optimizer->getDelta().vector().allFinite()) {
+    throw std::runtime_error("Non-finite registration update");
+  }
+  return trial;
+}
+
+void GlobalMapping::apply_registration_trial(CandidateGraph& edited, TrialISAM2Build&& trial) {
+  edited.values = std::move(trial.estimate);
+  isam2 = std::move(trial.optimizer);
+  update_submaps();
+  Callbacks::on_candidate_graph_updated(edited);
+  Callbacks::on_smoother_update_result(*isam2, trial.update_result);
+  Callbacks::on_update_submaps(submaps);
+}
+
 std::size_t GlobalMapping::change_registration_levels(RegistrationAction action, const RefinementProgress& progress, bool* limit_reached) {
   if (limit_reached) {
     *limit_reached = false;
@@ -695,36 +846,8 @@ std::size_t GlobalMapping::change_registration_levels(RegistrationAction action,
   // Fresh VGICP factors isolate mutable correspondence caches from the live solver.
   append_matching_costs(edited.factors, metadata.matching_cost_factors, 0);
   edited.values = isam2->calculateEstimate();
-  TrialISAM2Build trial;
   OptimizationState state{Phase::INCREMENTAL};
-  const auto run_trial = [&] {
-    trial = build_trial_isam2(edited.factors, edited.values, create_isam2_params());
-    log_pose_change(*logger, false, edited.values, trial.estimate);
-    int step = 0;
-    while (state.running()) {
-      const bool verify = state.phase == Phase::VERIFY;
-      ++step;
-      if (progress) {
-        const auto label = verify ? "Full check " : "Incremental optimization ";
-        progress(step, total, label + std::to_string(state.steps_in_phase + 1) + "/" + std::to_string(verify ? max_full_checks : max_incremental_steps));
-      }
-      trial.update_result = verify ? trial.optimizer->update({}, {}, full_update_params()) : trial.optimizer->update();
-      auto next = trial.optimizer->calculateEstimate();
-      const auto change = log_pose_change(*logger, verify, trial.estimate, next);
-      trial.estimate = std::move(next);
-      state = advance_optimization(state, change);
-    }
-  };
-#ifdef GTSAM_USE_TBB
-  static_cast<tbb::task_arena*>(tbb_task_arena.get())->execute(run_trial);
-#else
-  run_trial();
-#endif
-  // The iteration limit only stops the solver. Both outcomes must still
-  // pass the same validity checks before the live graph can be replaced.
-  if (!trial.optimizer->getDelta().vector().allFinite()) {
-    throw std::runtime_error("Non-finite registration update");
-  }
+  auto trial = optimize_registration_trial(edited, state, progress);
   // Verify the rebuilt factors too. A Between factor can keep the graph
   // connected even if a previously supported fine registration loses all hits.
   if (refine) {
@@ -741,12 +864,7 @@ std::size_t GlobalMapping::change_registration_levels(RegistrationAction action,
   if (progress) {
     progress(total, total, "Applying registration factors");
   }
-  edited.values = std::move(trial.estimate);
-  isam2 = std::move(trial.optimizer);
-  update_submaps();
-  Callbacks::on_candidate_graph_updated(edited);
-  Callbacks::on_smoother_update_result(*isam2, trial.update_result);
-  Callbacks::on_update_submaps(submaps);
+  apply_registration_trial(edited, std::move(trial));
   logger->info("{} {} coarse VGICP factors", refine ? "removed" : "restored", changed);
   if (state.phase == Phase::LIMIT_REACHED) {
     logger->warn("{} applied without convergence after {} full checks", refine ? "Refine" : "Restore coarse", max_full_checks);
@@ -907,16 +1025,7 @@ void GlobalMapping::prune_submaps(const std::vector<SubmapRange>& ranges) {
     throw std::invalid_argument(edit.diagnostic);
   }
 
-  // As in refinement, keep the trial solver's correspondence caches separate
-  // from the live ones. Reuse the map's GPU stream pool and exact VGICP levels.
-  GraphMetadata metadata;
-  gtsam::NonlinearFactorGraph factors;
-  collect_matching_costs(edit.factors, submaps, factors, metadata, false);
-  for (auto& factor : factors) {
-    if (dynamic_cast<const gtsam_points::IntegratedGICPFactor*>(factor.get())) factor = factor->clone();
-  }
-  append_matching_costs(factors, metadata.matching_cost_factors, 0);
-  edit.factors = std::move(factors);
+  edit.factors = copy_for_trial(edit.factors);
   try {
     commit_candidate(edit);
   } catch (const gtsam::IndeterminantLinearSystemException& e) {
@@ -1224,16 +1333,27 @@ gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2_impl(
   return result;
 }
 
-bool GlobalMapping::save(const std::string& path) {
-  if (edit_state == GraphEditState::IDLE) optimize();
-  return save_snapshot(path);
-}
-
-bool GlobalMapping::save_snapshot(const std::string& path) {
+bool GlobalMapping::can_save() const {
   if (edit_state != GraphEditState::IDLE) {
     logger->error("cannot save while graph editing is in progress");
     return false;
   }
+  const auto& graph = isam2->getFactorsUnsafe();
+  if (std::any_of(graph.begin(), graph.end(), is_temporary_merge)) {
+    logger->error("Cannot save with temporary merge constraints. Run Find overlapping submaps to complete the merge.");
+    return false;
+  }
+  return true;
+}
+
+bool GlobalMapping::save(const std::string& path) {
+  if (!can_save()) return false;
+  optimize();
+  return save_snapshot(path);
+}
+
+bool GlobalMapping::save_snapshot(const std::string& path) {
+  if (!can_save()) return false;
 
   boost::filesystem::create_directories(path);
 

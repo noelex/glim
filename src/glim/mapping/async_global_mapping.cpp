@@ -37,7 +37,15 @@ AsyncGlobalMapping::AsyncGlobalMapping(const std::shared_ptr<glim::GlobalMapping
   });
   find_overlaps_callback_id = GlobalMappingCallbacks::request_to_find_overlapping_submaps.add([this](double min_overlap) {
     if (min_overlap > 0.0) {
-      graph_requests.push_back([min_overlap](GlobalMappingBase& map) { map.find_overlapping_submaps(min_overlap); });
+      graph_requests.push_back([this, min_overlap](GlobalMappingBase& map) {
+        if (auto* mapping = dynamic_cast<GlobalMapping*>(&map)) {
+          auto previous = optimization.load();
+          const auto phase = mapping->find_overlapping_submaps(min_overlap, {});
+          if (phase && !previous.running()) optimization.compare_exchange_strong(previous, {*phase});
+        } else {
+          map.find_overlapping_submaps(min_overlap);
+        }
+      });
     }
   });
 

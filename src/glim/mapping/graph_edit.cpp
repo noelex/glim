@@ -1,5 +1,6 @@
 #include <glim/mapping/graph_edit.hpp>
 #include <glim/mapping/pose3_gauge_factor.hpp>
+#include <glim/mapping/temporary_between_factor.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -54,8 +55,7 @@ std::optional<double> gravity_sigma_near(
   return sigma;
 }
 
-gtsam::NonlinearFactor::shared_ptr adjust_merge_tilt(
-  const gtsam::BetweenFactor<gtsam::Pose3>& merge,
+gtsam::SharedNoiseModel adjust_merge_tilt(
   const gtsam::Pose3& world_pose2,
   const gtsam::noiseModel::Gaussian& noise,
   double target_sigma,
@@ -67,8 +67,7 @@ gtsam::NonlinearFactor::shared_ptr adjust_merge_tilt(
   keep.topLeftCorner<3, 3>() = up * up.transpose();
   const double tilt_variance = 2.0 * (target_sigma * target_sigma + source_sigma * source_sigma);
   const gtsam::Matrix6 covariance = keep * noise.covariance() * keep.transpose() + tilt_variance * (gtsam::Matrix6::Identity() - keep);
-  return gtsam::make_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
-    merge.key1(), merge.key2(), merge.measured(), gtsam::noiseModel::Gaussian::Covariance(covariance, false));
+  return gtsam::noiseModel::Gaussian::Covariance(covariance, false);
 }
 
 class KeyComponents {
@@ -478,13 +477,13 @@ CandidateGraph build_session_merge_candidate(
   const auto source_sigma = gravity_sigma_near(filtered_source_factors, source_key, sessions);
   candidate.factors.add(filtered_source_factors);
   candidate.values.insert(transformed_source_values);
-  const auto noise = dynamic_cast<const gtsam::noiseModel::Gaussian*>(merge_factor->noiseModel().get());
+  auto merge_noise = merge_factor->noiseModel();
+  const auto noise = dynamic_cast<const gtsam::noiseModel::Gaussian*>(merge_noise.get());
   if (target_sigma && source_sigma && noise && !noise->isConstrained()) {
     const auto& world_pose2 = candidate.values.at<gtsam::Pose3>(merge_factor->key2());
-    candidate.factors.push_back(adjust_merge_tilt(*merge_factor, world_pose2, *noise, *target_sigma, *source_sigma));
-  } else {
-    candidate.factors.push_back(options.merge_factor);
+    merge_noise = adjust_merge_tilt(world_pose2, *noise, *target_sigma, *source_sigma);
   }
+  candidate.factors.emplace_shared<TemporaryBetweenFactor>(merge_factor->key1(), merge_factor->key2(), merge_factor->measured(), merge_noise);
 
   ensure_pose_gauge_anchor(candidate.factors, candidate.values, original_anchors, plan.retained_target);
   refresh_connectivity(candidate);
