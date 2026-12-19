@@ -30,6 +30,7 @@ public:
   bool enable_imu;
   bool enable_optimization;
   bool enable_gravity_estimation;
+  bool enable_keyframe_redeskew;
   double imu_bias_noise_acc;
   double imu_bias_noise_gyro;
   // Keyframe update strategy params

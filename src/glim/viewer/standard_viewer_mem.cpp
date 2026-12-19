@@ -1,6 +1,7 @@
 #include <glim/viewer/standard_viewer_mem.hpp>
 #include "mapping_capacity.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <glim/mapping/sub_mapping.hpp>
 #include <glim/mapping/global_mapping.hpp>
@@ -29,10 +30,11 @@ MappingCapacity::Params MappingCapacity::from_config() {
   const GlobalMappingParams global;
   if (!global.enable_gpu) return {};
   const SubMappingParams local;
-  // OVERLAP has no distance threshold. Seed it with the shift that leaves
-  // the requested overlap along one axis of a coarse keyframe voxel.
+  // Estimate the shift that leaves the requested overlap along one voxel axis.
   const double coarse = local.keyframe_voxel_resolution * std::pow(local.keyframe_voxelmap_scaling_factor, local.keyframe_voxelmap_levels - 1);
-  const double spacing = local.keyframe_update_strategy == "DISPLACEMENT" ? local.keyframe_update_interval_trans : coarse * (1.0 - local.max_keyframe_overlap);
+  double spacing = coarse * (1.0 - local.max_keyframe_overlap);
+  if (local.keyframe_update_strategy == "DISPLACEMENT") spacing = local.keyframe_update_interval_trans;
+  if (local.keyframe_update_strategy == "ADAPTIVE") spacing = std::min(spacing, local.keyframe_update_interval_trans);
   // prepare_submap reuses the original GPU cloud at full sampling rate.
   const double extra_source = global.randomsampling_rate > 0.99 ? 0.0 : global.randomsampling_rate;
   double bytes = 0;

@@ -97,6 +97,12 @@ protected:
   update_smoother(const gtsam::NonlinearFactorGraph& new_factors, const gtsam::Values& new_values, const std::map<std::uint64_t, double>& new_stamp, int update_count = 0);
   virtual void update_smoother(int update_count = 1);
 
+private:
+  EstimationFrame::Ptr prepare_frame(
+    const PreprocessedFrame::ConstPtr& raw_frame,
+    const gtsam::NavState& scan_start,
+    const gtsam::imuBias::ConstantBias& bias);
+
 protected:
   std::unique_ptr<OdometryEstimationIMUParams> params;
 

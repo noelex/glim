@@ -6,10 +6,10 @@
   //
   // --- Keyframe management ---
   // max_num_keyframes              : Maximum number of keyframes in a submap
-  // keyframe_update_strategy       : "DISPLACEMENT" or "OVERLAP"
+  // keyframe_update_strategy       : "ADAPTIVE" selects on either motion or low overlap. "DISPLACEMENT" and "OVERLAP" use only their own criterion.
   // keyframe_update_min_points     : If a point cloud has fewer points than this, it is not considered as a keyframe
-  // keyframe_update_interval_*     : Threshold for "DISPLACEMENT" strategy
-  // max_keyframe_overlap           : Threshold for "OVERLAP" strategy
+  // keyframe_update_interval_*     : Translation (m) and rotation (rad) from the last keyframe for ADAPTIVE and DISPLACEMENT
+  // max_keyframe_overlap           : Overlap threshold with the last keyframe for ADAPTIVE and OVERLAP
   //
   // --- Relative pose factors ---
   // create_between_factors         : If true, create SE3 relative pose factors between consecutive frames (i.e., odom_factor)

@@ -186,46 +186,11 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
     logger->info("v_world_imu={}", convert_to_string(init_state->v_world_imu));
     logger->info("imu_bias={}", convert_to_string(init_state->imu_bias));
 
-    // Initialize the first frame
-    EstimationFrame::Ptr new_frame(new EstimationFrame);
-    new_frame->id = current;
-    new_frame->stamp = raw_frame->stamp;
-
     T_lidar_imu = init_state->T_lidar_imu;
     T_imu_lidar = T_lidar_imu.inverse();
 
-    new_frame->T_lidar_imu = init_state->T_lidar_imu;
-    new_frame->T_world_lidar = init_state->T_world_lidar;
-    new_frame->T_world_imu = init_state->T_world_imu;
-
-    new_frame->v_world_imu = init_state->v_world_imu;
-    new_frame->imu_bias = init_state->imu_bias;
-    new_frame->raw_frame = raw_frame;
-    OdometryHealth::validate(*new_frame);
-
-    // Transform points into IMU frame
-    std::vector<Eigen::Vector4d> points_imu(raw_frame->size());
-    for (int i = 0; i < raw_frame->size(); i++) {
-      points_imu[i] = T_imu_lidar * raw_frame->points[i];
-    }
-
-    std::vector<Eigen::Vector4d> normals;
-    std::vector<Eigen::Matrix4d> covs;
-    covariance_estimation->estimate(points_imu, raw_frame->neighbors, normals, covs);
-
-    auto frame = std::make_shared<gtsam_points::PointCloudCPU>(points_imu);
-    if (raw_frame->intensities.size()) {
-      frame->add_intensities(raw_frame->intensities);
-    }
-    frame->add_covs(covs);
-    frame->add_normals(normals);
-    new_frame->frame = frame;
-    new_frame->frame_id = FrameID::IMU;
-    if (gravity_feedback) {
-      new_frame->custom_data[SubmapGravityFeedback::key] = gravity_feedback;
-    }
-    new_frame->custom_data[ScanGeometry::key] = std::make_shared<ScanGeometry>(ScanGeometry::compute(*new_frame, -Eigen::Vector3d::UnitZ()));
-    create_frame(new_frame);
+    const gtsam::NavState initial_state(gtsam::Pose3(init_state->T_world_imu.matrix()), init_state->v_world_imu);
+    auto new_frame = prepare_frame(raw_frame, initial_state, gtsam::imuBias::ConstantBias(init_state->imu_bias));
 
     Callbacks::on_new_frame(new_frame);
     Callbacks::on_update_new_frame(new_frame);
@@ -331,60 +296,7 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
     new_factors.add(gtsam::BetweenFactor<gtsam::Vector3>(V(last), V(current), gtsam::Vector3::Zero(), gtsam::noiseModel::Isotropic::Sigma(3, 1.0)));
   }
 
-  // Motion prediction for deskewing (intra-scan)
-  std::vector<double> pred_imu_times;
-  std::vector<Eigen::Isometry3d> pred_imu_poses;
-  imu_integration->integrate_imu(raw_frame->stamp, raw_frame->scan_end_time, predicted_nav_world_imu, last_imu_bias, pred_imu_times, pred_imu_poses);
-
-  // Create EstimationFrame
-  EstimationFrame::Ptr new_frame(new EstimationFrame);
-  new_frame->id = current;
-  new_frame->stamp = raw_frame->stamp;
-
-  new_frame->T_lidar_imu = T_lidar_imu;
-  new_frame->T_world_imu = Eigen::Isometry3d(predicted_T_world_imu.matrix());
-  new_frame->T_world_lidar = Eigen::Isometry3d(predicted_T_world_imu.matrix()) * T_imu_lidar;
-  new_frame->v_world_imu = predicted_v_world_imu;
-  new_frame->imu_bias = last_imu_bias.vector();
-  new_frame->raw_frame = raw_frame;
-  OdometryHealth::validate(*new_frame);
-
-  if (params->save_imu_rate_trajectory) {
-    new_frame->imu_rate_trajectory.resize(8, pred_imu_times.size());
-
-    for (int i = 0; i < pred_imu_times.size(); i++) {
-      const Eigen::Vector3d trans = pred_imu_poses[i].translation();
-      const Eigen::Quaterniond quat(pred_imu_poses[i].linear());
-      new_frame->imu_rate_trajectory.col(i) << pred_imu_times[i], trans, quat.x(), quat.y(), quat.z(), quat.w();
-    }
-  }
-
-  // Deskew and tranform points into IMU frame
-  auto deskewed = deskewing->deskew(T_imu_lidar, pred_imu_times, pred_imu_poses, raw_frame->stamp, raw_frame->times, raw_frame->points);
-  for (auto& pt : deskewed) {
-    pt = T_imu_lidar * pt;
-  }
-
-  std::vector<Eigen::Vector4d> deskewed_normals;
-  std::vector<Eigen::Matrix4d> deskewed_covs;
-  covariance_estimation->estimate(deskewed, raw_frame->neighbors, deskewed_normals, deskewed_covs);
-
-  auto frame = std::make_shared<gtsam_points::PointCloudCPU>(deskewed);
-  if (raw_frame->intensities.size()) {
-    frame->add_intensities(raw_frame->intensities);
-  }
-  frame->add_covs(deskewed_covs);
-  frame->add_normals(deskewed_normals);
-  new_frame->frame = frame;
-  new_frame->frame_id = FrameID::IMU;
-  if (gravity_feedback) {
-    new_frame->custom_data[SubmapGravityFeedback::key] = gravity_feedback;
-    new_frame->custom_data[SubmapGravityFeedback::deskew_gravity_key] =
-      std::make_shared<Eigen::Vector3d>(imu_integration->integrated_measurements().p().n_gravity);
-  }
-  new_frame->custom_data[ScanGeometry::key] =
-    std::make_shared<ScanGeometry>(ScanGeometry::compute(*new_frame, imu_integration->integrated_measurements().p().n_gravity));
-  create_frame(new_frame);
+  auto new_frame = prepare_frame(raw_frame, predicted_nav_world_imu, last_imu_bias);
 
   Callbacks::on_new_frame(new_frame);
   frames.push_back(new_frame);
@@ -434,6 +346,64 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
   }
 
   return frames[current];
+}
+
+EstimationFrame::Ptr OdometryEstimationIMU::prepare_frame(
+  const PreprocessedFrame::ConstPtr& raw_frame,
+  const gtsam::NavState& scan_start,
+  const gtsam::imuBias::ConstantBias& bias) {
+  auto new_frame = std::make_shared<EstimationFrame>();
+  new_frame->id = frames.size();
+  new_frame->stamp = raw_frame->stamp;
+  new_frame->T_lidar_imu = T_lidar_imu;
+  new_frame->T_world_imu = Eigen::Isometry3d(scan_start.pose().matrix());
+  new_frame->T_world_lidar = new_frame->T_world_imu * T_imu_lidar;
+  new_frame->v_world_imu = scan_start.velocity();
+  new_frame->imu_bias = bias.vector();
+  new_frame->raw_frame = raw_frame;
+  OdometryHealth::validate(*new_frame);
+
+  // Predict within the scan without consuming samples needed by the next IMU factor.
+  std::vector<double> pred_imu_times;
+  std::vector<Eigen::Isometry3d> pred_imu_poses;
+  imu_integration->integrate_imu(raw_frame->stamp, raw_frame->scan_end_time, scan_start, bias, pred_imu_times, pred_imu_poses);
+
+  if (params->save_imu_rate_trajectory) {
+    new_frame->imu_rate_trajectory.resize(8, pred_imu_times.size());
+
+    for (int i = 0; i < pred_imu_times.size(); i++) {
+      const Eigen::Vector3d trans = pred_imu_poses[i].translation();
+      const Eigen::Quaterniond quat(pred_imu_poses[i].linear());
+      new_frame->imu_rate_trajectory.col(i) << pred_imu_times[i], trans, quat.x(), quat.y(), quat.z(), quat.w();
+    }
+  }
+
+  // Deskew and transform points into IMU frame
+  auto deskewed = deskewing->deskew(T_imu_lidar, pred_imu_times, pred_imu_poses, raw_frame->stamp, raw_frame->times, raw_frame->points);
+  for (auto& pt : deskewed) {
+    pt = T_imu_lidar * pt;
+  }
+
+  std::vector<Eigen::Vector4d> deskewed_normals;
+  std::vector<Eigen::Matrix4d> deskewed_covs;
+  covariance_estimation->estimate(deskewed, raw_frame->neighbors, deskewed_normals, deskewed_covs);
+
+  auto frame = std::make_shared<gtsam_points::PointCloudCPU>(deskewed);
+  if (raw_frame->intensities.size()) {
+    frame->add_intensities(raw_frame->intensities);
+  }
+  frame->add_covs(deskewed_covs);
+  frame->add_normals(deskewed_normals);
+  new_frame->frame = frame;
+  new_frame->frame_id = FrameID::IMU;
+  const auto& gravity = imu_integration->integrated_measurements().p().n_gravity;
+  if (gravity_feedback) {
+    new_frame->custom_data[SubmapGravityFeedback::key] = gravity_feedback;
+    new_frame->custom_data[SubmapGravityFeedback::deskew_gravity_key] = std::make_shared<Eigen::Vector3d>(gravity);
+  }
+  new_frame->custom_data[ScanGeometry::key] = std::make_shared<ScanGeometry>(ScanGeometry::compute(*new_frame, gravity));
+  create_frame(new_frame);
+  return new_frame;
 }
 
 std::vector<EstimationFrame::ConstPtr> OdometryEstimationIMU::get_remaining_frames() {

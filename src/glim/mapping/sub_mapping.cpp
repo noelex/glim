@@ -74,6 +74,7 @@ SubMappingParams::SubMappingParams() {
 
   enable_imu = config.param<bool>("sub_mapping", "enable_imu", true);
   enable_optimization = config.param<bool>("sub_mapping", "enable_optimization", true);
+  enable_keyframe_redeskew = config.param<bool>("sub_mapping", "enable_keyframe_redeskew").value_or(true);
   enable_gravity_estimation = config.has_param("sub_mapping", "enable_gravity_estimation") && config.param<bool>("sub_mapping", "enable_gravity_estimation", false);
   imu_bias_noise_acc = 1e-4;
   imu_bias_noise_gyro = 1e-5;
@@ -126,8 +127,10 @@ SubMapping::SubMapping(const SubMappingParams& params) : params(params) {
   }
   submap_count = 0;
   imu_integration.reset(new IMUIntegration);
-  deskewing.reset(new CloudDeskewing);
-  covariance_estimation.reset(new CloudCovarianceEstimation);
+  if (params.enable_imu && params.enable_keyframe_redeskew) {
+    deskewing = std::make_unique<CloudDeskewing>();
+    covariance_estimation = std::make_unique<CloudCovarianceEstimation>();
+  }
 
   values.reset(new gtsam::Values);
   graph.reset(new gtsam::NonlinearFactorGraph);
@@ -172,7 +175,7 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
 
     std::vector<double> imu_stamps;
     std::vector<Eigen::Isometry3d> imu_poses;
-    // Deskew in the original scan's odometry frame, even if feedback has advanced since then.
+    // Keep the exported IMU trajectory in the original scan's gravity frame even if feedback has advanced.
     const auto* gravity = odom_frame->get_custom_data<Eigen::Vector3d>(SubmapGravityFeedback::deskew_gravity_key);
     imu_integration->integrate_imu(odom_frame->stamp, next_frame->stamp, nav_world_imu, imu_bias, imu_stamps, imu_poses, gravity);
 
@@ -327,25 +330,27 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
   if (keyframes.empty()) {
     insert_as_keyframe = num_points > 0;
   } else if (num_points > params.keyframe_update_min_points) {
-    // Overlap-based keyframe update
-    if (params.keyframe_update_strategy == "OVERLAP") {
+    const auto& strategy = params.keyframe_update_strategy;
+    const bool use_motion = strategy == "ADAPTIVE" || strategy == "DISPLACEMENT";
+    const bool use_overlap = strategy == "ADAPTIVE" || strategy == "OVERLAP";
+    if (!use_motion && !use_overlap) {
+      logger->warn("unknown keyframe update strategy ({})", strategy);
+    }
+
+    const Eigen::Isometry3d delta = keyframes.back()->T_world_sensor().inverse() * odom_frame->T_world_sensor();
+    // Long stretches of similar geometry can retain high overlap for several metres.
+    // Test motion first so a forced keyframe needs no GPU overlap query.
+    if (use_motion) {
+      insert_as_keyframe = delta.translation().norm() > params.keyframe_update_interval_trans ||
+                           Eigen::AngleAxisd(delta.linear()).angle() > params.keyframe_update_interval_rot;
+    }
+    if (use_overlap && !insert_as_keyframe) {
       if (keyframes.back()->voxelmaps.empty() || num_points < 10) {
         logger->warn("voxelmap or odom_frame is empty!! (voxelmap={} odom_frame={})", keyframes.back()->voxelmaps.size(), num_points);
       } else {
-        const double overlap =
-          gtsam_points::overlap_auto(keyframes.back()->voxelmaps.back(), odom_frame->frame, keyframes.back()->T_world_sensor().inverse() * odom_frame->T_world_sensor());
+        const double overlap = gtsam_points::overlap_auto(keyframes.back()->voxelmaps.back(), odom_frame->frame, delta);
         insert_as_keyframe = overlap < params.max_keyframe_overlap;
       }
-    }
-    // Displacement-based keyframe update
-    else if (params.keyframe_update_strategy == "DISPLACEMENT") {
-      const Eigen::Isometry3d delta_from_keyframe = keyframes.back()->T_world_sensor().inverse() * odom_frame->T_world_sensor();
-      const double delta_trans = delta_from_keyframe.translation().norm();
-      const double delta_angle = Eigen::AngleAxisd(delta_from_keyframe.linear()).angle();
-
-      insert_as_keyframe = delta_trans > params.keyframe_update_interval_trans || delta_angle > params.keyframe_update_interval_rot;
-    } else {
-      logger->warn("unknown keyframe update strategy ({})", params.keyframe_update_strategy);
     }
   }
 
@@ -433,8 +438,8 @@ void SubMapping::insert_frame(const EstimationFrame::ConstPtr& odom_frame_) {
 
 void SubMapping::insert_keyframe(const int current, const EstimationFrame::ConstPtr& odom_frame) {
   gtsam_points::PointCloud::ConstPtr deskewed_frame = odom_frame->frame;
-  // Re-perform deskewing with smoothed IMU poses
-  if (params.enable_imu && odom_frame->raw_frame && odom_frame->imu_rate_trajectory.cols() >= 2) {
+  // Reuse the odometry cloud and its covariances unless keyframe re-deskewing is enabled.
+  if (deskewing && odom_frame->raw_frame && odom_frame->imu_rate_trajectory.cols() >= 2) {
     if (std::abs(odom_frame->stamp - odom_frame->imu_rate_trajectory(0, 0)) > 1e-3) {
       logger->warn("inconsistent frame stamp and imu_rate stamp!! (odom_frame={} imu_rate_trajectory={})", odom_frame->stamp, odom_frame->imu_rate_trajectory(0, 0));
     }
