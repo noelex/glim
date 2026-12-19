@@ -4,6 +4,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <set>
 #include <tuple>
 
 namespace glim::loops {
@@ -119,6 +120,17 @@ private:
   std::vector<std::vector<SubmapRange>> ranges;
 };
 
+// Repeated bays can register well even in both directions. Skip the drift
+// search if two distinct submaps already tie the visits together.
+bool share_two_neighbours(const std::set<int>& a, const std::set<int>& b) {
+  if (a.size() < 2 || b.size() < 2) return false;
+  int count = 0;
+  for (int id : a) {
+    if (b.count(id) && ++count == 2) return true;
+  }
+  return false;
+}
+
 struct Region {
   MissingLoop loop;
   double best_overlap;
@@ -164,21 +176,34 @@ Proposals proposals(const LoopSnapshot& map, LoopSearch& search) {
   // point clouds farther along the same pass still need manual alignment.
   Coverage skip_registration(tracks);
   std::map<Pair, bool> existing;
+  std::vector<std::set<int>> loop_neighbours(map.nodes.size());
   for (const auto& edge : map.edges) {
     if (search.cancel) return {};
     const auto [i, j] = std::minmax(edge.target, edge.source);
     if (!tracks.valid(i) || !tracks.valid(j) || !tracks.revisit(i, j)) continue;
+    if (loop_neighbours[i].count(j)) continue;
     auto& active = existing[{i, j}];
-    if (active) continue;
     // Check the actual directed level at the current poses. An edge with
     // zero inliers at every level blocks Find but remains eligible for GICP.
     const auto& a = map.nodes[edge.target];
     const auto& b = map.nodes[edge.source];
-    if (!edge.voxels || gtsam_points::overlap_auto(edge.voxels, b.sampled, a.pose.inverse() * b.pose) > 0.0) {
+    const Pose delta = a.pose.inverse() * b.pose;
+    const double overlap = edge.voxels ? gtsam_points::overlap_auto(edge.voxels, b.sampled, delta) : 1.0;
+    if (!(overlap > 0.0)) continue;
+    if (!active) {
       active = true;
       connected.add(i, j, coverage_distance);
       skip_registration.add(i, j, registration_neighbourhood);
     }
+    // Indirect coverage needs more than a stray voxel hit. After refinement
+    // the active level can be finer than the one used by Find.
+    if (edge.voxels) {
+      if (std::lround(overlap * b.sampled->size()) < min_registration_inliers) continue;
+      if (overlap < search.min_overlap &&
+          (edge.voxels == a.coarse || gtsam_points::overlap_auto(a.coarse, b.sampled, delta) < search.min_overlap)) continue;
+    }
+    loop_neighbours[i].insert(j);
+    loop_neighbours[j].insert(i);
   }
   connected.merge();
 
@@ -217,7 +242,7 @@ Proposals proposals(const LoopSnapshot& map, LoopSearch& search) {
               continue;
             }
           }
-          if (sampled) manual.push_back({i, j});
+          if (sampled && !share_two_neighbours(loop_neighbours[i], loop_neighbours[j])) manual.push_back({i, j});
         }
       }
     }

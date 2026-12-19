@@ -40,6 +40,21 @@ LoopSnapshot revisit(bool ground_only = false) {
   return map;
 }
 
+LoopSnapshot repeated_bays() {
+  auto map = revisit();
+  map.nodes[1].pose.translation() = Vector(14, 0, 0);
+  // Identical corners in different bays admit a perfect but wrong alignment.
+  // Two submaps from a third pass overlap both at the current poses.
+  auto middle = map.nodes[0];
+  middle.recording = 2;
+  middle.pose.translation().x() = 7;
+  map.nodes.push_back(middle);
+  map.nodes.push_back(middle);
+  const auto& voxels = middle.coarse;
+  map.edges = {{0, 2, voxels}, {2, 1, voxels}, {3, 0, voxels}, {1, 3, voxels}};
+  return map;
+}
+
 std::vector<MissingLoop> detect(const LoopSnapshot& map, double threshold = 0.2) {
   LoopSearch search;
   search.min_overlap = threshold;
@@ -214,6 +229,59 @@ TEST(LoopDetection, NearbyConnectionDoesNotHideVerifiedDriftFartherAlongPass) {
   EXPECT_EQ(found.front().source, 1);
   map.nodes.back().pose.translation().x() = 6;
   EXPECT_TRUE(detect(map).empty());
+}
+
+TEST(LoopDetection, SkipsRepeatedBaysOnlyWithTwoDistinctSharedRevisits) {
+  auto map = repeated_bays();
+  EXPECT_TRUE(detect(map).empty());
+  // Another level or direction on the same pair is not a second bridge.
+  map.edges.back() = {1, 2, map.nodes[1].coarse};
+  const auto found = detect(map);
+  ASSERT_EQ(found.size(), 1);
+  EXPECT_EQ(found.front().kind, LoopKind::Manual);
+  EXPECT_EQ(found.front().target, 0);
+  EXPECT_EQ(found.front().source, 1);
+
+  map = repeated_bays();
+  map.nodes[2].recording = map.nodes[3].recording = 1;
+  EXPECT_EQ(detect(map).size(), 1);  // Ordinary along-track edges do not count.
+}
+
+TEST(LoopDetection, SharedRevisitNeedsSupportOnTheActiveLevel) {
+  auto map = repeated_bays();
+  map.edges.back().voxels = corner(false, Vector(0, 0, 20)).coarse;
+  EXPECT_EQ(detect(map).size(), 1);
+
+  // Even 100% overlap is weak evidence when there is only one sample.
+  map = repeated_bays();
+  map.nodes[3].sampled = std::make_shared<gtsam_points::PointCloudCPU>(std::vector<Vector>{Vector::Zero()});
+  EXPECT_EQ(detect(map).size(), 1);
+  map.edges.push_back({3, 1, map.nodes[3].coarse});
+  EXPECT_TRUE(detect(map).empty());
+}
+
+TEST(LoopDetection, ChecksCoarseOverlapForRefinedRevisits) {
+  auto map = repeated_bays();
+  auto fine = std::make_shared<gtsam_points::GaussianVoxelMapCPU>(0.1);
+  fine->insert(*map.nodes[1].cloud);
+  map.edges.back().voxels = fine;
+
+  // Only the first 32 samples hit the fine grid. The others are within
+  // the same coarse voxel but clear of the floor and both walls.
+  std::vector<Vector> samples(32, Vector::Zero());
+  samples.resize(256, Vector::Constant(0.15));
+  map.nodes[3].sampled = std::make_shared<gtsam_points::PointCloudCPU>(samples);
+  EXPECT_TRUE(detect(map).empty());
+  map.nodes[1].coarse = fine;
+  EXPECT_EQ(detect(map).size(), 1);
+}
+
+TEST(LoopDetection, SharedRevisitsDoNotHideFindOverlappingSubmaps) {
+  auto map = repeated_bays();
+  map.nodes[1].pose.setIdentity();
+  const auto found = detect(map);
+  ASSERT_EQ(found.size(), 1);
+  EXPECT_EQ(found.front().kind, LoopKind::Overlapping);
 }
 
 TEST(LoopDetection, LostExistingLevelCannotBeReaddedByFind) {
