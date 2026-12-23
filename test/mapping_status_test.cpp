@@ -10,6 +10,34 @@ namespace {
 using namespace std::chrono_literals;
 using Time = MappingMetrics::Clock::time_point;
 
+TEST(DegeneracyOverlay, RestoresWeakAxisInTheScanGravityPlane) {
+  const Eigen::Vector3d lidar(4, 2, 1);
+  const Eigen::AngleAxisd tilt(0.4, Eigen::Vector3d::UnitX());
+  const Eigen::Vector3d down = tilt * Eigen::Vector3d(0, 0, -9.81);
+  const HorizontalConstraints axes{{12, 0.05}, {2, 0.5}, 1000, Eigen::Vector2d::UnitY()};
+  const auto marker = DegeneracyOverlay::make(GeometryState::Single, lidar, down, axes);
+  ASSERT_TRUE(marker);
+  const auto& pose = marker->odom_from_marker;
+  EXPECT_TRUE(pose.translation().isApprox(lidar));
+  EXPECT_TRUE(pose.linear().col(2).isApprox(-down.normalized()));
+  EXPECT_TRUE(pose.linear().col(0).isApprox(tilt * Eigen::Vector3d::UnitY()));
+}
+
+TEST(DegeneracyOverlay, OnlySingleRequiresADistinctMatchedDirection) {
+  const Eigen::Vector3d lidar(4, 2, 1), down(0, 3, -9);
+  HorizontalConstraints axes{{2, 0.5}, {2, 0.5}, 1000, Eigen::Vector2d::UnitX()};
+  EXPECT_FALSE(DegeneracyOverlay::make(GeometryState::Single, lidar, down, axes));
+  EXPECT_FALSE(DegeneracyOverlay::make(GeometryState::Single, lidar, down, std::nullopt));
+  axes.strong.strength = 12;
+  EXPECT_FALSE(DegeneracyOverlay::make(GeometryState::Normal, lidar, down, axes));
+  EXPECT_FALSE(DegeneracyOverlay::make(GeometryState::Insufficient, lidar, down, axes));
+  EXPECT_FALSE(DegeneracyOverlay::make(GeometryState::Dual, lidar, Eigen::Vector3d::Zero(), axes));
+  const auto ring = DegeneracyOverlay::make(GeometryState::Dual, lidar, down, std::nullopt);
+  ASSERT_TRUE(ring);
+  EXPECT_TRUE(ring->odom_from_marker.translation().isApprox(lidar));
+  EXPECT_TRUE(ring->odom_from_marker.linear().col(2).isApprox(-down.normalized()));
+}
+
 TEST(MappingHistory, IncludesInFlightSubmapUntilGlobalInsertionFinishes) {
   MappingHistory history;
   MappingMetrics::Local sample;

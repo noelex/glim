@@ -55,6 +55,54 @@ TEST(ScanGeometry, NormalizedHorizontalSpectrumIncludesOffDiagonal) {
   EXPECT_TRUE(ScanGeometry{}.horizontal_eigenvalues().isZero());
 }
 
+TEST(HorizontalConstraints, FlatGroundIsOneTangentUnitOnBothAxes) {
+  const auto axes = HorizontalConstraints::compute(sample(0, 0, 1000), 500 * Eigen::Matrix2d::Identity(), 1000, {0.001, 1, 1});
+  ASSERT_TRUE(axes);
+  EXPECT_DOUBLE_EQ(axes->strong.strength, 1);
+  EXPECT_DOUBLE_EQ(axes->weak.strength, 1);
+  EXPECT_DOUBLE_EQ(axes->strong.tangent_fraction, 1);
+  EXPECT_DOUBLE_EQ(axes->weak.tangent_fraction, 1);
+  EXPECT_DOUBLE_EQ(axes->full_scale, 1000);
+}
+
+TEST(HorizontalConstraints, UsesMatchedPrincipalAxesAndNormalizesByMatchCount) {
+  // Wall normal at 45 degrees. Rescaling the covariance and the match
+  // count by the same factor leaves the summed Hessian unchanged.
+  Eigen::Matrix2d h;
+  h << 250250, 249750, 249750, 250250;
+  const auto wall = sample(500, 500, 0, 500);
+  for (int k : {1, 2}) {
+    const auto axes = HorizontalConstraints::compute(wall, h, 1000 * k, Vector(0.001, 1, 1) * k);
+    ASSERT_TRUE(axes);
+    EXPECT_NEAR(axes->strong.strength, 1000, 1e-9);
+    EXPECT_NEAR(axes->weak.strength, 1, 1e-9);
+    EXPECT_NEAR(axes->strong.tangent_fraction, 0, 1e-9);
+    EXPECT_NEAR(axes->weak.tangent_fraction, 1, 1e-9);
+    EXPECT_NEAR(axes->weak_direction.norm(), 1, 1e-9);
+    EXPECT_NEAR(axes->weak_direction.dot(Eigen::Vector2d(1, 1)), 0, 1e-9);
+  }
+  h << 1000, 0, 0, 2000;
+  const auto axes = HorizontalConstraints::compute(wall, h, 1000, {0.001, 1, 1});
+  ASSERT_TRUE(axes);
+  EXPECT_DOUBLE_EQ(axes->strong.strength, 4);
+  EXPECT_DOUBLE_EQ(axes->weak.strength, 2);
+  EXPECT_NEAR(std::abs(axes->weak_direction.x()), 1, 1e-9);
+  EXPECT_NEAR(axes->strong.tangent_fraction, 0.125, 1e-9);
+  EXPECT_NEAR(axes->weak.tangent_fraction, 0.25, 1e-9);
+}
+
+TEST(HorizontalConstraints, MissingOrInvalidInputsHaveNoReading) {
+  const Vector plane(0.001, 1, 1);
+  Eigen::Matrix2d h = Eigen::Matrix2d::Identity();
+  EXPECT_FALSE(HorizontalConstraints::compute(normal, h, 0, plane));
+  EXPECT_FALSE(HorizontalConstraints::compute({}, h, 2, plane));
+  EXPECT_FALSE(HorizontalConstraints::compute(normal, h, 2, {1, 1, 1}));
+  h(0, 0) = 0;
+  EXPECT_FALSE(HorizontalConstraints::compute(normal, h, 2, plane));
+  h(0, 0) = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(HorizontalConstraints::compute(normal, h, 2, plane));
+}
+
 TEST(GeometryMonitor, MixedWeakDirectionsUpgradeAndRecoverOnScanTime) {
   GeometryMonitor m;
   m.update(10, single);

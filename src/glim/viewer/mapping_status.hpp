@@ -96,6 +96,19 @@ struct MappingHistory {
   }
 };
 
+// The marker is anchored in odometry. Apply the latest map correction at draw time.
+struct DegeneracyOverlay {
+  GeometryState state;
+  Eigen::Isometry3d odom_from_marker;
+
+  static std::optional<DegeneracyOverlay> make(
+    GeometryState state,
+    const Eigen::Vector3d& lidar,
+    const Eigen::Vector3d& down,
+    const std::optional<HorizontalConstraints>& constraints);
+  void draw(const inspector::Projection& projection, const Eigen::Isometry3d& map_from_odom) const;
+};
+
 class MappingStatus {
 public:
   using State = LiveMappingViewer::State;
@@ -115,7 +128,10 @@ private:
   void arrows();
   StandardViewer& viewer;
   std::optional<GeometryMonitor> geometry;
+  std::optional<HorizontalConstraints> constraints;
+  std::optional<DegeneracyOverlay> degeneracy;
   int geometry_callback;
+  bool show_degeneracy = true;
   bool show_gravity = false;
   bool gravity_enabled = false;
   bool feedback_enabled = false;

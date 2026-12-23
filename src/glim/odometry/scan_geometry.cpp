@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <Eigen/Eigenvalues>
 #include <glim/odometry/estimation_frame.hpp>
 
 namespace glim {
@@ -41,6 +42,37 @@ Eigen::Vector2d ScanGeometry::horizontal_eigenvalues() const {
   const double xx = upper[15], xy = upper[16], yy = upper[18];
   const double delta = std::hypot(xx - yy, 2 * xy);
   return Eigen::Vector2d(std::max(0.0, xx + yy - delta), xx + yy + delta) / (2.0 * std::max(1, normal_count()));
+}
+
+std::optional<HorizontalConstraints> HorizontalConstraints::compute(
+  const ScanGeometry& scan,
+  const Eigen::Matrix2d& horizontal_hessian,
+  int matches,
+  const Eigen::Vector3d& plane_variances) {
+  const int normals = scan.normal_count();
+  if (matches <= 0 || normals <= 0 || !horizontal_hessian.allFinite() || !plane_variances.allFinite() ||
+      plane_variances[0] <= 0 || plane_variances[1] <= plane_variances[0] || plane_variances[1] != plane_variances[2]) {
+    return std::nullopt;
+  }
+
+  // VGICP inverts the sum of two covariances. An aligned planar pair
+  // contributes 1 / (2 * tangent_variance) along either tangent.
+  const Eigen::Matrix2d h = (horizontal_hessian + horizontal_hessian.transpose()) * (plane_variances[1] / matches);
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig;
+  eig.computeDirect(h);
+  if (eig.info() != Eigen::Success || !eig.eigenvalues().allFinite() || eig.eigenvalues()[0] <= 0) return std::nullopt;
+
+  // Total strength is measured. Estimate the split from the scan's mean
+  // tangent projector I - n n^T, since the solver only retains the sum.
+  Eigen::Matrix2d normal;
+  normal << scan.upper[15], scan.upper[16], scan.upper[16], scan.upper[18];
+  const auto project = [&](int i) {
+    const auto axis = eig.eigenvectors().col(i);
+    const double strength = eig.eigenvalues()[i];
+    const double tangent = 1.0 - axis.dot(normal * axis) / normals;
+    return Axis{strength, std::clamp(tangent / strength, 0.0, 1.0)};
+  };
+  return HorizontalConstraints{project(1), project(0), plane_variances[1] / plane_variances[0], eig.eigenvectors().col(0)};
 }
 
 namespace {

@@ -1,10 +1,13 @@
 #include "mapping_status.hpp"
 #include "geometry_style.hpp"
 
+#include <cmath>
 #include <numeric>
 #include <fmt/format.h>
 #include <glim/util/config.hpp>
+#include <glim/util/trajectory_manager.hpp>
 #include <glim/odometry/callbacks.hpp>
+#include <glim/odometry/submap_gravity_feedback.hpp>
 #include <glim/viewer/standard_viewer.hpp>
 #include <guik/viewer/light_viewer.hpp>
 #include <imgui.h>
@@ -22,11 +25,23 @@ MappingStatus::MappingStatus(StandardViewer& owner) : viewer(owner) {
     feedback_enabled = odom.param<bool>("odometry_estimation", "enable_submap_gravity_feedback").value_or(true);
   }
   odom_callback = M::on_odometry.add([this](double ms) { viewer.invoke([this, ms] { history.odometry.add(ms); }); });
-  geometry_callback = OdometryEstimationCallbacks::on_new_frame.add([this](const EstimationFrame::ConstPtr& frame) {
+  geometry_callback = OdometryEstimationCallbacks::on_update_new_frame.add([this](const EstimationFrame::ConstPtr& frame) {
     if (const auto* data = frame->get_custom_data<ScanGeometry>(ScanGeometry::key)) {
-      viewer.invoke([this, stamp = frame->stamp, scan = *data] {
+      const auto* axes = frame->get_custom_data<HorizontalConstraints>(HorizontalConstraints::key);
+      const auto* gravity = frame->get_custom_data<Eigen::Vector3d>(SubmapGravityFeedback::deskew_gravity_key);
+      const Eigen::Vector3d down = gravity ? *gravity : -Eigen::Vector3d::UnitZ();
+      const Eigen::Vector3d lidar = frame->T_world_lidar.translation();
+      viewer.invoke([this, stamp = frame->stamp, scan = *data, sample = axes ? std::optional(*axes) : std::nullopt, lidar, down] {
         if (!geometry) geometry.emplace();
         geometry->update(stamp, scan);
+        constraints = sample;
+        degeneracy = DegeneracyOverlay::make(geometry->state(), lidar, down, constraints);
+      });
+    } else {
+      viewer.invoke([this] {
+        geometry.reset();
+        constraints.reset();
+        degeneracy.reset();
       });
     }
   });
@@ -46,7 +61,7 @@ MappingStatus::MappingStatus(StandardViewer& owner) : viewer(owner) {
 }
 
 MappingStatus::~MappingStatus() {
-  OdometryEstimationCallbacks::on_new_frame.remove(geometry_callback);
+  OdometryEstimationCallbacks::on_update_new_frame.remove(geometry_callback);
   MappingMetrics::on_odometry.remove(odom_callback);
   MappingMetrics::on_feedback.remove(feedback_callback);
   MappingMetrics::on_local.remove(local_callback);
@@ -78,6 +93,37 @@ constexpr ImVec4 aqua{0.31f, 0.88f, 0.96f, 1.0f};
 constexpr ImVec4 green{0.39f, 0.92f, 0.64f, 1.0f};
 constexpr ImVec4 amber{1.0f, 0.78f, 0.29f, 1.0f};
 constexpr ImVec4 violet{0xE5 / 255.0f, 0x8A / 255.0f, 1.0f, 1.0f};
+
+void constraint_row(const char* label, const HorizontalConstraints::Axis& axis, double full_scale) {
+  const float unit = ImGui::GetFontSize();
+  ImGui::BeginGroup();
+  ImGui::TextUnformatted(label);
+  ImGui::SameLine(6.6f * unit);
+  ImGui::Text("%.1fx", axis.strength);
+  ImGui::SameLine(12 * unit);
+  const auto pos = ImGui::GetCursorScreenPos();
+  const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+  ImGui::Dummy({width, unit});
+  // Log only the total length. The two segments retain their linear shares.
+  const float filled = width * std::min(1.0, std::log1p(axis.strength) / std::log1p(full_scale));
+  const float split = filled * (1.0 - axis.tangent_fraction);
+  auto draw = ImGui::GetWindowDrawList();
+  const auto bar = [&](float left, float right, ImVec4 color) {
+    if (right > left) draw->AddRectFilled({pos.x + left, pos.y + unit * 0.2f}, {pos.x + right, pos.y + unit * 0.8f}, ImGui::ColorConvertFloat4ToU32(color));
+  };
+  bar(0, width, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+  bar(0, split, aqua);
+  bar(split, filled, amber);
+  ImGui::EndGroup();
+  if (ImGui::IsItemHovered()) {
+    ImGui::BeginTooltip();
+    ImGui::Text("%s horizontal axis   %.2fx per match", label, axis.strength);
+    ImGui::TextDisabled("Log scale, 1x = planar tangent");
+    ImGui::TextColored(aqua, "Normal  (est.)   %.1f%%", 100 * (1.0 - axis.tangent_fraction));
+    ImGui::TextColored(amber, "Tangent (est.)   %.1f%%", 100 * axis.tangent_fraction);
+    ImGui::EndTooltip();
+  }
+}
 
 std::string elapsed(double seconds) {
   const auto t = static_cast<int64_t>(std::max(0.0, seconds));
@@ -245,6 +291,68 @@ void MappingStatus::inclinometer() {
   ImGui::EndGroup();
 }
 
+std::optional<DegeneracyOverlay> DegeneracyOverlay::make(
+  GeometryState state,
+  const Eigen::Vector3d& lidar,
+  const Eigen::Vector3d& down,
+  const std::optional<HorizontalConstraints>& constraints) {
+  if (state != GeometryState::Single && state != GeometryState::Dual) return std::nullopt;
+  if (!lidar.allFinite() || !down.allFinite() || down.squaredNorm() < 1e-12) return std::nullopt;
+
+  Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+  pose.translation() = lidar;
+  // The VGICP eigenvector already includes sensor attitude. Only undo the
+  // gravity leveling used for this scan, never rotate by the LiDAR yaw again.
+  pose.linear() = Eigen::Quaterniond::FromTwoVectors(down, -Eigen::Vector3d::UnitZ()).conjugate().toRotationMatrix();
+  if (state == GeometryState::Single) {
+    if (!constraints || constraints->strong.strength <= constraints->weak.strength) return std::nullopt;
+    const auto& axis = constraints->weak_direction;
+    if (!axis.allFinite() || axis.squaredNorm() < 1e-12) return std::nullopt;
+    pose.rotate(Eigen::AngleAxisd(std::atan2(axis.y(), axis.x()), Eigen::Vector3d::UnitZ()));
+  }
+  return DegeneracyOverlay{state, pose};
+}
+
+void DegeneracyOverlay::draw(const inspector::Projection& projection, const Eigen::Isometry3d& map_from_odom) const {
+  const Eigen::Isometry3f pose = (map_from_odom * odom_from_marker).cast<float>();
+  Eigen::Vector2f center;
+  if (!projection.project(pose.translation(), center) || (center.array() < 0).any() || (center.array() >= projection.size.array()).any()) return;
+
+  auto* draw = ImGui::GetBackgroundDrawList();
+  const auto tint = ImGui::ColorConvertFloat4ToU32(geometry_color(state));
+  const auto shadow = IM_COL32(0, 0, 0, 200);
+  const auto segment = [&](float x0, float y0, float x1, float y1) {
+    Eigen::Vector2f a, b;
+    if (!projection.project(pose * Eigen::Vector3f(x0, y0, 0), a) || !projection.project(pose * Eigen::Vector3f(x1, y1, 0), b)) return;
+    draw->AddLine({a.x(), a.y()}, {b.x(), b.y()}, shadow, 5);
+    draw->AddLine({a.x(), a.y()}, {b.x(), b.y()}, tint, 3);
+  };
+  if (state == GeometryState::Single) {
+    constexpr float length = 2.5f;
+    Eigen::Vector2f tip;
+    if (projection.project(pose * Eigen::Vector3f(length, 0, 0), tip) && (tip - center).norm() < 4) {
+      // Viewed end-on, the transverse caps alone would indicate the wrong axis.
+      draw->AddCircleFilled({center.x(), center.y()}, 5, shadow);
+      draw->AddCircleFilled({center.x(), center.y()}, 3, tint);
+      return;
+    }
+    for (float sign : {-1.0f, 1.0f}) {
+      for (int i = 0; i < 8; ++i) {
+        const float end = sign * (length - i * 0.3f);
+        segment(end - sign * 0.2f, 0, end, 0);
+      }
+      segment(sign * length, -0.16f, sign * length, 0.16f);
+    }
+  } else {
+    constexpr float radius = 1.5f;
+    for (int i = 0; i < 24; ++i) {
+      const float a = i * (2 * M_PI / 24);
+      const float b = a + 0.65f * (2 * M_PI / 24);
+      segment(radius * std::cos(a), radius * std::sin(a), radius * std::cos(b), radius * std::sin(b));
+    }
+  }
+}
+
 void MappingStatus::arrows() {
   auto window = guik::LightViewer::instance();
   const auto size = ImGui::GetIO().DisplaySize;
@@ -306,6 +414,15 @@ void MappingStatus::draw(State state, bool show_submaps) {
       ImGui::TextUnformatted("Geometry");
       ImGui::SameLine();
       ImGui::TextColored(geometry_color(geometry->state()), "%s", geometry_label(geometry->state()));
+      if (constraints) {
+        constraint_row("Strong", constraints->strong, constraints->full_scale);
+        constraint_row("Weak", constraints->weak, constraints->full_scale);
+      } else {
+        ImGui::TextDisabled("Strong     N/A");
+        ImGui::TextDisabled("Weak       N/A");
+      }
+      ImGui::Checkbox("Degeneracy overlay", &show_degeneracy);
+      if (ImGui::IsItemHovered()) ImGui::SetTooltip("Yellow dashes mark the weak axis. A red ring indicates dual-axis degeneracy.");
     }
     if (viewer.capacity) {
       ImGui::Separator();
@@ -334,6 +451,10 @@ void MappingStatus::draw(State state, bool show_submaps) {
   }
   ImGui::End();
   if (show_gravity && show_submaps) arrows();
+  if (monitor && show_degeneracy && degeneracy && size.x > 0 && size.y > 0) {
+    const auto window = guik::LightViewer::instance();
+    degeneracy->draw({window->projection_matrix() * window->view_matrix(), {size.x, size.y}, 0}, viewer.trajectory->get_T_world_odom());
+  }
 }
 
 }  // namespace glim

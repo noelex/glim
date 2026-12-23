@@ -23,6 +23,7 @@ public:
    * @param eigvals Eigenvalues to be forced to regularized covariance matrices (default [1e-3, 1.0, 1.0])
    */
   void set_regularization_eigvals(const Eigen::Vector3d& eigvals);
+  const Eigen::Vector3d& get_regularization_eigvals() const { return regularization_eigvals; }
 
   /**
    * @brief Set the radius of the neighbor kernel used for covariance estimation

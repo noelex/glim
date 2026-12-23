@@ -1,13 +1,16 @@
 #include <glim/odometry/odometry_estimation_gpu.hpp>
 #include <glim/odometry/odometry_health.hpp>
+#include <glim/odometry/scan_geometry.hpp>
 
 #include <algorithm>
+#include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/slam/BetweenFactor.h>
 
 #include <gtsam_points/cuda/cuda_stream.hpp>
+#include <gtsam_points/cuda/kernels/linearized_system.cuh>
 #include <gtsam_points/cuda/stream_temp_buffer_roundrobin.hpp>
 #include <gtsam_points/types/point_cloud_cpu.hpp>
 #include <gtsam_points/types/point_cloud_gpu.hpp>
@@ -35,6 +38,26 @@ using Callbacks = OdometryEstimationCallbacks;
 using gtsam::symbol_shorthand::B;  // IMU bias
 using gtsam::symbol_shorthand::V;  // IMU velocity   (v_world_imu)
 using gtsam::symbol_shorthand::X;  // IMU pose       (T_world_imu)
+
+namespace {
+// Keep just the source translation block of the last GPU reduction. The
+// optimizer consumes the full result, so reading it later would require a
+// second registration pass. Re-linearizing the same pair replaces its sample.
+class OdometryVGICP : public gtsam_points::IntegratedVGICPFactorGPU {
+public:
+  using IntegratedVGICPFactorGPU::IntegratedVGICPFactorGPU;
+
+  void store_linearized(const void* output) override {
+    IntegratedVGICPFactorGPU::store_linearized(output);
+    const auto& system = *static_cast<const gtsam_points::LinearizedSystem6*>(output);
+    translation = system.H_source.bottomRightCorner<3, 3>();
+    matches = system.num_inliers;
+  }
+
+  Eigen::Matrix3f translation = Eigen::Matrix3f::Zero();
+  int matches = 0;
+};
+}  // namespace
 
 OdometryEstimationGPUParams::OdometryEstimationGPUParams() : OdometryEstimationIMUParams() {
   // odometry config
@@ -109,6 +132,27 @@ void OdometryEstimationGPU::create_frame(EstimationFrame::Ptr& new_frame) {
 }
 
 void OdometryEstimationGPU::update_frames(const int current, const gtsam::NonlinearFactorGraph& new_factors) {
+  // Use the same predicted attitude and gravity as ScanGeometry, before
+  // the base class replaces the frame pose with the optimized estimate.
+  auto& frame = *frames[current];
+  if (current > 0 && Callbacks::on_update_new_frame) {
+    Eigen::Matrix3d hessian = Eigen::Matrix3d::Zero();
+    int matches = 0;
+    for (const auto& factor : new_factors) {
+      const auto* match = dynamic_cast<const OdometryVGICP*>(factor.get());
+      if (!match || match->keys().back() != X(current) || !match->matches) continue;
+      hessian += match->translation.cast<double>();
+      matches += match->matches;
+    }
+    const auto* scan = frame.get_custom_data<ScanGeometry>(ScanGeometry::key);
+    if (scan && matches > 0) {
+      const auto& down = imu_integration->integrated_measurements().p().n_gravity;
+      const auto level = Eigen::Quaterniond::FromTwoVectors(down, -Eigen::Vector3d::UnitZ());
+      const Eigen::Matrix<double, 2, 3> xy = (level.toRotationMatrix() * frame.T_world_imu.linear()).topRows<2>();
+      const auto axes = HorizontalConstraints::compute(*scan, xy * hessian * xy.transpose(), matches, covariance_estimation->get_regularization_eigvals());
+      if (axes) frame.custom_data[HorizontalConstraints::key] = std::make_shared<HorizontalConstraints>(*axes);
+    }
+  }
   OdometryEstimationIMU::update_frames(current, new_factors);
 
   // iSAM2 linearizes new factors during update. Read their cached counts
@@ -155,7 +199,7 @@ gtsam::NonlinearFactorGraph OdometryEstimationGPU::create_factors(const int curr
     const auto& buffer = stream_buffer.second;
 
     for (const auto& voxelmap : target->voxelmaps) {
-      auto factor = gtsam::make_shared<gtsam_points::IntegratedVGICPFactorGPU>(target_key, source_key, voxelmap, source->frame, stream, buffer);
+      auto factor = gtsam::make_shared<OdometryVGICP>(target_key, source_key, voxelmap, source->frame, stream, buffer);
       factor->set_enable_surface_validation(true);
       factors.add(factor);
     }
@@ -172,7 +216,7 @@ gtsam::NonlinearFactorGraph OdometryEstimationGPU::create_factors(const int curr
     const auto& buffer = stream_buffer.second;
 
     for (const auto& voxelmap : target->voxelmaps) {
-      auto factor = gtsam::make_shared<gtsam_points::IntegratedVGICPFactorGPU>(fixed_target_pose, source_key, voxelmap, source->frame, stream, buffer);
+      auto factor = gtsam::make_shared<OdometryVGICP>(fixed_target_pose, source_key, voxelmap, source->frame, stream, buffer);
       factor->set_enable_surface_validation(true);
       factors.add(factor);
     }

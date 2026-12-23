@@ -21,6 +21,25 @@ struct ScanGeometry {
   Eigen::Vector2d horizontal_eigenvalues() const;
 };
 
+// Live only. Strength is averaged over matches in units of a planar tangent.
+struct HorizontalConstraints {
+  static constexpr const char* key = "glim.horizontal_constraints";
+  struct Axis {
+    double strength;
+    double tangent_fraction;
+  };
+  Axis strong, weak;
+  double full_scale;
+  // Unoriented line in the same gravity-leveled odometry plane as ScanGeometry.
+  Eigen::Vector2d weak_direction;
+
+  static std::optional<HorizontalConstraints> compute(
+    const ScanGeometry& scan,
+    const Eigen::Matrix2d& horizontal_hessian,
+    int matches,
+    const Eigen::Vector3d& plane_variances);
+};
+
 enum class GeometryState { Normal, Insufficient, Single, Dual };
 
 // Shared by the live display and archive inspection. All times are scan stamps.
