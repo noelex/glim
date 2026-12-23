@@ -1,6 +1,7 @@
 #include <glim/mapping/global_mapping.hpp>
 #include <glim/util/checked_output.hpp>
 #include "loop_registration.hpp"
+#include "offline_optimizer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -347,7 +348,7 @@ GlobalMapping::GlobalMapping(const GlobalMappingParams& params) : params(params)
   const auto isam2_params = create_isam2_params();
 
   if (params.enable_optimization) {
-    isam2.reset(new gtsam_points::ISAM2Ext(isam2_params));
+    isam2 = make_global_optimizer(isam2_params, params.offline);
   } else {
     isam2.reset(new gtsam_points::ISAM2ExtDummy(isam2_params));
   }
@@ -753,7 +754,7 @@ TrialISAM2Build GlobalMapping::optimize_registration_trial(const CandidateGraph&
   TrialISAM2Build trial;
   constexpr int total = 1 + max_incremental_steps + max_full_checks;
   const auto run_trial = [&] {
-    trial = build_trial_isam2(edited.factors, edited.values, create_isam2_params());
+    trial = build_trial_isam2(edited.factors, edited.values, create_isam2_params(), params.offline);
     log_pose_change(*logger, false, edited.values, trial.estimate);
     int step = 0;
     while (state.running()) {
@@ -796,7 +797,7 @@ std::size_t GlobalMapping::change_registration_levels(RegistrationAction action,
   if (limit_reached) {
     *limit_reached = false;
   }
-  if (!can_refine() || edit_state != GraphEditState::IDLE || isam2->empty() || !new_factors->empty() || !new_values->empty()) {
+  if (!can_refine() || edit_state != GraphEditState::IDLE || isam2->getLinearizationPoint().empty() || !new_factors->empty() || !new_values->empty()) {
     throw std::logic_error("Registration refinement requires an idle offline map with optimization enabled");
   }
 
@@ -916,7 +917,7 @@ void GlobalMapping::optimize_incremental() {
 }
 
 GlobalMapping::OptimizationState GlobalMapping::optimize_continuous_step(OptimizationState state) {
-  if (!state.running() || !params.offline || !params.enable_optimization || edit_state != GraphEditState::IDLE || isam2->empty()) {
+  if (!state.running() || !params.offline || !params.enable_optimization || edit_state != GraphEditState::IDLE || isam2->getLinearizationPoint().empty()) {
     return {};
   }
 
@@ -939,7 +940,8 @@ bool GlobalMapping::optimize_step(bool full, OptimizationState* loop) {
     return false;
   }
 
-  if (isam2->empty()) {
+  // The offline solver keeps estimates without retaining a Bayes tree.
+  if (!params.enable_optimization || isam2->getLinearizationPoint().empty()) {
     return false;
   }
 
@@ -1043,7 +1045,7 @@ void GlobalMapping::commit_candidate(CandidateGraph& edit) {
   auto next_mask = submap_ranges_to_mask(next_ranges, submaps.size());
 
   TrialISAM2Build trial;
-  const auto solve = [&] { trial = build_trial_isam2(edit.factors, edit.values, create_isam2_params()); };
+  const auto solve = [&] { trial = build_trial_isam2(edit.factors, edit.values, create_isam2_params(), params.offline); };
 #ifdef GTSAM_USE_TBB
   static_cast<tbb::task_arena*>(tbb_task_arena.get())->execute(solve);
 #else
@@ -1256,7 +1258,7 @@ gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2(
   const bool measure = params.offline && params.enable_optimization && (loop || logger->should_log(spdlog::level::info));
   gtsam::Values before;
   if (measure) {
-    if (!isam2->empty()) {
+    if (!isam2->getLinearizationPoint().empty()) {
       before = isam2->calculateEstimate();
     }
     // On load or insertion, new poses have no previous optimizer estimate.
@@ -1321,7 +1323,7 @@ gtsam_points::ISAM2ResultExt GlobalMapping::update_isam2_impl(
     const auto isam2_params = create_isam2_params();
 
     if (params.enable_optimization) {
-      isam2.reset(new gtsam_points::ISAM2Ext(isam2_params));
+      isam2 = make_global_optimizer(isam2_params, params.offline);
     } else {
       isam2.reset(new gtsam_points::ISAM2ExtDummy(isam2_params));
     }

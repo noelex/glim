@@ -1,6 +1,7 @@
 #include <glim/mapping/graph_edit.hpp>
 #include <glim/mapping/pose3_gauge_factor.hpp>
 #include <glim/mapping/temporary_between_factor.hpp>
+#include "offline_optimizer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -497,6 +498,10 @@ void append_candidate_factors(CandidateGraph& candidate, const gtsam::NonlinearF
 }
 
 TrialISAM2Build build_trial_isam2(const gtsam::NonlinearFactorGraph& factors, const gtsam::Values& values, const gtsam::ISAM2Params& params) {
+  return build_trial_isam2(factors, values, params, false);
+}
+
+TrialISAM2Build build_trial_isam2(const gtsam::NonlinearFactorGraph& factors, const gtsam::Values& values, const gtsam::ISAM2Params& params, bool offline) {
   validate_factor_keys(factors, values);
 
   // iSAM2 can retain an unreferenced initial value without proving it is
@@ -518,7 +523,7 @@ TrialISAM2Build build_trial_isam2(const gtsam::NonlinearFactorGraph& factors, co
   }
 
   TrialISAM2Build result;
-  result.optimizer = std::make_unique<gtsam_points::ISAM2Ext>(params);
+  result.optimizer = make_global_optimizer(params, offline);
   result.update_result = result.optimizer->update(factors, values);
   result.estimate = result.optimizer->calculateEstimate();
 

@@ -236,16 +236,20 @@ CandidateGraph build_session_merge_candidate(
   const std::vector<RegistrationSession>& sessions = {});
 
 /**
- * @brief Build and validate a graph in a fresh iSAM2 instance
+ * @brief Build and validate a graph in a fresh optimizer
  * @param factors Complete candidate factors
  * @param values Complete candidate initial values
  * @param params Parameters shared with the active optimizer
+ * @param offline Use the offline solver policy for this trial
  * @return Temporary optimizer, update result, and complete estimate
  *
  * Factor/value consistency is validated before insertion. Exceptions are
  * intentionally propagated to the transaction caller. The active optimizer
  * is never accessed or modified by this function.
  */
+TrialISAM2Build build_trial_isam2(const gtsam::NonlinearFactorGraph& factors, const gtsam::Values& values, const gtsam::ISAM2Params& params, bool offline);
+
+/// Build a trial using the original iSAM2 policy.
 TrialISAM2Build build_trial_isam2(const gtsam::NonlinearFactorGraph& factors, const gtsam::Values& values, const gtsam::ISAM2Params& params);
 
 }  // namespace glim

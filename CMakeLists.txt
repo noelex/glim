@@ -114,6 +114,7 @@ add_library(glim SHARED
   src/glim/mapping/loop_proposals.cpp
   src/glim/mapping/loop_detection.cpp
   src/glim/mapping/graph_edit.cpp
+  src/glim/mapping/offline_optimizer.cpp
   src/glim/mapping/global_mapping.cpp
   src/glim/mapping/global_mapping_pose_graph.cpp
   # GPU-related
@@ -300,6 +301,9 @@ if(DEFINED ENV{ROS_VERSION})
       find_package(ament_cmake_gtest REQUIRED)
       ament_add_gtest(loop_detection_test test/loop_detection_test.cpp)
       target_link_libraries(loop_detection_test glim)
+      ament_add_gtest(offline_optimizer_test test/offline_optimizer_test.cpp)
+      target_include_directories(offline_optimizer_test PRIVATE src/glim/mapping)
+      target_link_libraries(offline_optimizer_test glim)
       ament_add_gtest(scan_geometry_test test/scan_geometry_test.cpp)
       target_link_libraries(scan_geometry_test glim)
       ament_add_gtest(submap_keyframe_test test/submap_keyframe_test.cpp)
