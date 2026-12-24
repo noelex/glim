@@ -6,6 +6,10 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <gtsam_points/config.hpp>
+#ifdef GTSAM_POINTS_USE_CUDA
+#include <gtsam_points/types/gaussian_voxelmap_gpu.hpp>
+#endif
 
 namespace glim::loops {
 namespace {
@@ -13,6 +17,47 @@ using Pair = std::pair<int, int>;
 constexpr double coverage_distance = 30.0;
 constexpr double registration_radius = 45.0;
 constexpr double registration_neighbourhood = 6.0;
+// Bound the work between cancellation checks and progress updates.
+constexpr std::size_t batch_size = 256;
+
+struct OverlapCheck {
+  int target, source;
+  gtsam_points::GaussianVoxelMap::ConstPtr voxels;
+  double overlap = 1.0;  // Relative poses and GICP do not need a voxel test.
+};
+
+// Keep the original pair order even when only some checks can run on the GPU.
+template <class Check>
+void measure(const LoopSnapshot& map, std::vector<Check>& checks, const LoopSearch& search) {
+#ifdef GTSAM_POINTS_USE_CUDA
+  std::vector<gtsam_points::GaussianVoxelMap::ConstPtr> targets;
+  std::vector<gtsam_points::PointCloud::ConstPtr> sources;
+  std::vector<Pose> deltas;
+  std::vector<std::size_t> indices;
+#endif
+  for (std::size_t k = 0; k < checks.size(); ++k) {
+    if (search.cancel) return;
+    auto& check = checks[k];
+    if (!check.voxels) continue;
+    const auto& b = map.nodes[check.source];
+    const Pose delta = map.nodes[check.target].pose.inverse() * b.pose;
+#ifdef GTSAM_POINTS_USE_CUDA
+    if (b.sampled->points_gpu && dynamic_cast<const gtsam_points::GaussianVoxelMapGPU*>(check.voxels.get())) {
+      targets.push_back(check.voxels);
+      sources.push_back(b.sampled);
+      deltas.push_back(delta);
+      indices.push_back(k);
+      continue;
+    }
+#endif
+    check.overlap = gtsam_points::overlap_auto(check.voxels, b.sampled, delta);
+  }
+#ifdef GTSAM_POINTS_USE_CUDA
+  if (indices.empty() || search.cancel) return;
+  const auto overlaps = gtsam_points::overlap_gpu(targets, sources, deltas);
+  for (std::size_t k = 0; k < indices.size(); ++k) checks[indices[k]].overlap = overlaps[k];
+#endif
+}
 
 // Measure coverage independently along each pass. Two crossings at the
 // same position can be far apart on the trajectory, even in one recording.
@@ -177,44 +222,87 @@ Proposals proposals(const LoopSnapshot& map, LoopSearch& search) {
   Coverage skip_registration(tracks);
   std::map<Pair, bool> existing;
   std::vector<std::set<int>> loop_neighbours(map.nodes.size());
-  for (const auto& edge : map.edges) {
+  search.begin_stage("Checking existing constraints", 0, 10, map.edges.size());
+  std::vector<OverlapCheck> checks, coarse_checks;
+  for (std::size_t first = 0; first < map.edges.size(); first += batch_size) {
     if (search.cancel) return {};
-    const auto [i, j] = std::minmax(edge.target, edge.source);
-    if (!tracks.valid(i) || !tracks.valid(j) || !tracks.revisit(i, j)) continue;
-    if (loop_neighbours[i].count(j)) continue;
-    auto& active = existing[{i, j}];
-    // Check the actual directed level at the current poses. An edge with
-    // zero inliers at every level blocks Find but remains eligible for GICP.
-    const auto& a = map.nodes[edge.target];
-    const auto& b = map.nodes[edge.source];
-    const Pose delta = a.pose.inverse() * b.pose;
-    const double overlap = edge.voxels ? gtsam_points::overlap_auto(edge.voxels, b.sampled, delta) : 1.0;
-    if (!(overlap > 0.0)) continue;
-    if (!active) {
-      active = true;
-      connected.add(i, j, coverage_distance);
-      skip_registration.add(i, j, registration_neighbourhood);
+    const auto last = std::min(first + batch_size, map.edges.size());
+    checks.clear();
+    for (std::size_t k = first; k < last; ++k) {
+      const auto& edge = map.edges[k];
+      const auto [i, j] = std::minmax(edge.target, edge.source);
+      if (!tracks.valid(i) || !tracks.valid(j) || !tracks.revisit(i, j) || loop_neighbours[i].count(j)) continue;
+      checks.push_back({edge.target, edge.source, edge.voxels});
     }
-    // Indirect coverage needs more than a stray voxel hit. After refinement
-    // the active level can be finer than the one used by Find.
-    if (edge.voxels) {
-      if (std::lround(overlap * b.sampled->size()) < min_registration_inliers) continue;
-      if (overlap < search.min_overlap &&
-          (edge.voxels == a.coarse || gtsam_points::overlap_auto(a.coarse, b.sampled, delta) < search.min_overlap)) continue;
+    measure(map, checks, search);
+    if (search.cancel) return {};
+    coarse_checks.clear();
+    for (const auto& check : checks) {
+      const auto [i, j] = std::minmax(check.target, check.source);
+      // A pair with zero inliers on every directed level still blocks Find.
+      auto& active = existing[{i, j}];
+      if (!(check.overlap > 0.0)) continue;
+      if (!active) {
+        active = true;
+        connected.add(i, j, coverage_distance);
+        skip_registration.add(i, j, registration_neighbourhood);
+      }
+      if (loop_neighbours[i].count(j)) continue;
+      // Refined levels need some support themselves, but can use Find's
+      // coarser level to reach the overlap threshold for indirect coverage.
+      if (check.voxels) {
+        const auto count = map.nodes[check.source].sampled->size();
+        if (std::lround(check.overlap * count) < min_registration_inliers) continue;
+        if (check.overlap < search.min_overlap) {
+          const auto& coarse = map.nodes[check.target].coarse;
+          if (check.voxels != coarse) coarse_checks.push_back({check.target, check.source, coarse});
+          continue;
+        }
+      }
+      loop_neighbours[i].insert(j);
+      loop_neighbours[j].insert(i);
     }
-    loop_neighbours[i].insert(j);
-    loop_neighbours[j].insert(i);
+    measure(map, coarse_checks, search);
+    if (search.cancel) return {};
+    for (const auto& check : coarse_checks) {
+      if (check.overlap < search.min_overlap) continue;
+      loop_neighbours[check.target].insert(check.source);
+      loop_neighbours[check.source].insert(check.target);
+    }
+    search.advance(last - first);
   }
   connected.merge();
 
+  search.begin_stage("Scanning submaps", 10, 25, map.nodes.size());
   const double radius = std::max(registration_radius, map.max_distance);
   std::map<Pair, std::vector<int>> cells;
   std::vector<OverlapBounds> bounds(map.nodes.size());
   std::vector<Region> regions;
   std::vector<Hypothesis> manual;
+  struct Candidate : OverlapCheck {
+    bool covered, sampled;
+  };
+  std::vector<Candidate> candidates;
+  const auto process_candidates = [&] {
+    measure(map, candidates, search);
+    if (search.cancel) return;
+    for (const auto& c : candidates) {
+      const int i = c.target, j = c.source;
+      if (c.voxels && c.overlap >= search.min_overlap) {
+        if (!c.covered) add_region(tracks, regions, i, j, c.overlap);
+        skip_registration.add(i, j, c.covered ? registration_neighbourhood : coverage_distance);
+      } else if (c.sampled && !share_two_neighbours(loop_neighbours[i], loop_neighbours[j])) {
+        manual.push_back({i, j});
+      }
+    }
+    candidates.clear();
+  };
   for (int j = 0; j < map.nodes.size(); ++j) {
     if (search.cancel) return {};
-    if (!tracks.valid(j)) continue;
+    if (!tracks.valid(j)) {
+      search.advance();
+      continue;
+    }
     const auto& b = map.nodes[j];
     bounds[j].build(b, search.min_overlap);
     const int x = std::floor(b.pose.translation().x() / radius);
@@ -233,21 +321,19 @@ Proposals proposals(const LoopSnapshot& map, LoopSearch& search) {
           if (covered && !sampled) continue;
           const Pose delta = a.pose.inverse() * b.pose;
           // Same direction, 3D distance, sampling and inclusive threshold as Find.
-          if (delta.translation().squaredNorm() <= map.max_distance * map.max_distance &&
-              bounds[i].box.squaredExteriorDistance(delta.translation()) <= bounds[j].radius_squared && !existing.count({i, j})) {
-            const double ratio = gtsam_points::overlap_auto(a.coarse, b.sampled, delta);
-            if (ratio >= search.min_overlap) {
-              if (!covered) add_region(tracks, regions, i, j, ratio);
-              skip_registration.add(i, j, covered ? registration_neighbourhood : coverage_distance);
-              continue;
-            }
-          }
-          if (sampled && !share_two_neighbours(loop_neighbours[i], loop_neighbours[j])) manual.push_back({i, j});
+          const bool check_overlap = delta.translation().squaredNorm() <= map.max_distance * map.max_distance &&
+                                     bounds[i].box.squaredExteriorDistance(delta.translation()) <= bounds[j].radius_squared &&
+                                     !existing.count({i, j});
+          if (!check_overlap && !sampled) continue;
+          candidates.push_back({{i, j, check_overlap ? a.coarse : nullptr}, covered, sampled});
+          if (candidates.size() == batch_size) process_candidates();
         }
       }
     }
+    process_candidates();
+    if (search.cancel) return {};
     cells[{x, y}].push_back(j);
-    search.percent = 20 * (j + 1) / map.nodes.size();
+    search.advance();
   }
 
   // Prefer the existing global Find workflow if it can connect the same

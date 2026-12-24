@@ -1,7 +1,14 @@
+#include <algorithm>
 #include <gtest/gtest.h>
 #include <glim/mapping/loop_detection.hpp>
+#include <gtsam_points/config.hpp>
 #include <gtsam_points/types/gaussian_voxelmap_cpu.hpp>
 #include <gtsam_points/types/point_cloud_cpu.hpp>
+#ifdef GTSAM_POINTS_USE_CUDA
+#include <cuda_runtime_api.h>
+#include <gtsam_points/types/gaussian_voxelmap_gpu.hpp>
+#include <gtsam_points/types/point_cloud_gpu.hpp>
+#endif
 
 namespace glim {
 namespace {
@@ -61,8 +68,66 @@ std::vector<MissingLoop> detect(const LoopSnapshot& map, double threshold = 0.2)
   search.threads = 2;
   auto found = detect_missing_loops(map, search);
   EXPECT_EQ(search.percent, 100);
+  EXPECT_EQ(search.progress().percent, 100);
   return found;
 }
+
+TEST(LoopDetection, ShowsPartialProgressAndResetsStageCounts) {
+  LoopSearch search;
+  EXPECT_EQ(search.progress().stage, "Preparing map snapshot");
+  search.begin_stage("Checking existing constraints", 0, 10, 140000);
+  search.advance(256);
+  const auto checking = search.progress();
+  EXPECT_EQ(checking.completed, 256);
+  EXPECT_EQ(checking.total, 140000);
+  EXPECT_GT(checking.percent, 0);
+  EXPECT_LT(checking.percent, 1);
+  search.begin_stage("Scanning submaps", 10, 25, 4000);
+  EXPECT_EQ(search.progress().completed, 0);
+#pragma omp parallel for num_threads(2)
+  for (int i = 0; i < 4000; ++i) search.advance();
+  const auto scanning = search.progress();
+  EXPECT_EQ(scanning.completed, scanning.total);
+  EXPECT_EQ(scanning.percent, 25);
+  EXPECT_EQ(search.percent, 25);
+}
+
+TEST(LoopDetection, KeepsAllCandidatesAcrossBatchBoundaries) {
+  auto a = corner();
+  LoopSnapshot map;
+  map.nodes.assign(513, a);
+  a.recording = 1;
+  map.nodes.push_back(a);
+  const auto found = detect(map);
+  ASSERT_EQ(found.size(), 1);
+  EXPECT_EQ(found.front().pair_count, 513);
+  // Only the last constraint has support, after two batches of lost levels.
+  auto lost = corner(false, Vector(0, 0, 20)).coarse;
+  for (int i = 0; i < 512; ++i) map.edges.push_back({i, 513, lost});
+  map.edges.push_back({512, 513, a.coarse});
+  EXPECT_TRUE(detect(map).empty());
+}
+
+#ifdef GTSAM_POINTS_USE_CUDA
+TEST(LoopDetection, BatchesMixedGpuAndCpuConstraints) {
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) GTEST_SKIP() << "CUDA device unavailable";
+
+  auto map = repeated_bays();
+  const auto cloud = gtsam_points::PointCloudGPU::clone(*map.nodes[0].cloud);
+  auto voxels = std::make_shared<gtsam_points::GaussianVoxelMapGPU>(1.0f);
+  voxels->insert(*cloud);
+  for (auto& node : map.nodes) node.sampled = cloud;
+  // Mix directed GPU edges, a CPU edge and a relative pose in the same batch.
+  map.edges.front().voxels = voxels;
+  map.edges[1].voxels.reset();
+  map.edges.back().voxels = voxels;
+  EXPECT_TRUE(detect(map).empty());
+  map.nodes[3].sampled = std::make_shared<gtsam_points::PointCloudGPU>(std::vector<Vector>{Vector::Zero()});
+  std::reverse(map.edges.begin(), map.edges.end());
+  EXPECT_EQ(detect(map).size(), 1);
+}
+#endif
 
 TEST(LoopDetection, SolvesHeightAndPlanarDriftAfterLongTrip) {
   auto map = revisit();
@@ -298,6 +363,7 @@ TEST(LoopDetection, NoDetectionOnGroundOnlyOrAfterCancellation) {
   LoopSearch search;
   search.cancel = true;
   EXPECT_TRUE(detect_missing_loops(revisit(), search).empty());
+  EXPECT_LT(search.progress().percent, 100);
 }
 }  // namespace
 }  // namespace glim

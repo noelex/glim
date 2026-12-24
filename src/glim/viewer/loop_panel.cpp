@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fmt/format.h>
 #include <glim/mapping/async_global_mapping.hpp>
 #include <guik/viewer/light_viewer.hpp>
 #include <imgui.h>
@@ -13,6 +14,16 @@ namespace {
 template <class T>
 bool ready(std::future<T>& f) {
   return f.valid() && f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
+std::string progress_label(const LoopSearch::Progress& progress) {
+  if (!progress.total) return progress.stage;
+  return fmt::format("{}  {} / {}", progress.stage, progress.completed, progress.total);
+}
+
+std::string percent_label(double percent) {
+  if (percent == 0) return "Preparing...";
+  return percent < 0.1 ? "<0.1%" : fmt::format("{:.1f}%", percent);
 }
 
 std::string span_label(SubmapRange range) {
@@ -110,9 +121,11 @@ std::size_t LoopPanel::missing_count() const {
 
 void LoopPanel::menu() {
   std::string label = "Missing Loops ";
+  const auto progress = job && !requested && !paused && !job->cancel ? std::optional(job->progress()) : std::nullopt;
   if (paused) label += "(paused)";
   else if (requested) label += "...";
-  else if (job) label += std::to_string(job->percent.load()) + "%";
+  else if (progress) label += percent_label(progress->percent);
+  else if (job) label += "(cancelling)";
   else if (!error.empty()) label += "!";
   else if (!snapshot) label += "(stopped)";
   else label += "(" + std::to_string(missing_count()) + ")";
@@ -121,7 +134,10 @@ void LoopPanel::menu() {
     // Respect a manual open and close even while the first scan is running.
     auto_open_pending = false;
   }
-  if (ImGui::IsItemHovered()) ImGui::SetTooltip("Missing loops requiring manual alignment or Find overlapping submaps");
+  if (ImGui::IsItemHovered()) {
+    if (progress) ImGui::SetTooltip("%s", progress_label(*progress).c_str());
+    else ImGui::SetTooltip("Missing loops requiring manual alignment or Find overlapping submaps");
+  }
 }
 
 std::optional<MissingLoop> LoopPanel::draw(bool finding_overlaps) {
@@ -144,12 +160,20 @@ std::optional<MissingLoop> LoopPanel::draw(bool finding_overlaps) {
   if (paused) {
     ImGui::TextDisabled("%s", finding_overlaps ? "Waiting for the overlap search to finish." : "Waiting for map edits or optimization to finish.");
   } else if (requested || job) {
-    if (ImGui::Button("Cancel")) {
+    if (job && job->cancel && !requested) {
+      ImGui::TextDisabled("Cancelling...");
+    } else if (ImGui::Button("Cancel")) {
       invalidate();
       requested = false;
+    } else if (requested) {
+      ImGui::SameLine();
+      ImGui::TextDisabled("Waiting to start...");
+    } else {
+      const auto progress = job->progress();
+      ImGui::SameLine();
+      ImGui::ProgressBar(progress.percent / 100.0f, ImVec2(-1, 0), percent_label(progress.percent).c_str());
+      ImGui::TextWrapped("%s", progress_label(progress).c_str());
     }
-    ImGui::SameLine();
-    ImGui::ProgressBar(job ? job->percent.load() / 100.0f : 0.0f);
   } else if (ImGui::Button("Detect Loop Closures")) {
     invalidate();
     start_after = 0;

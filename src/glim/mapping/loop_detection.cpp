@@ -51,6 +51,27 @@ std::optional<Match> verify(const LoopSnapshot& map, const Hypothesis& h, const 
 }
 }  // namespace
 
+LoopSearch::Progress LoopSearch::progress() const {
+  std::lock_guard<std::mutex> lock(progress_mutex);
+  return current;
+}
+
+void LoopSearch::begin_stage(const char* stage, int first, int last, std::size_t total) {
+  std::lock_guard<std::mutex> lock(progress_mutex);
+  current = {stage, 0, total, static_cast<double>(first)};
+  first_percent = first;
+  last_percent = last;
+  percent = first;
+}
+
+void LoopSearch::advance(std::size_t count) {
+  std::lock_guard<std::mutex> lock(progress_mutex);
+  if (!current.total) return;
+  current.completed += count;
+  current.percent = first_percent + (last_percent - first_percent) * (static_cast<double>(current.completed) / current.total);
+  percent = static_cast<int>(current.percent);
+}
+
 bool same_loop_region(const LoopSnapshot& map, const MissingLoop& a, const MissingLoop& b) {
   if (a.kind == LoopKind::Overlapping && b.kind == LoopKind::Overlapping) {
     const auto intersects = [](SubmapRange x, SubmapRange y) { return x.first <= y.last && y.first <= x.last; };
@@ -67,11 +88,12 @@ std::vector<MissingLoop> detect_missing_loops(const LoopSnapshot& map, LoopSearc
   auto [pairs, overlapping] = proposals(map, search);
   if (search.cancel) return {};
   if (pairs.empty()) {
-    search.percent = 100;
+    search.begin_stage("Done", 100, 100);
     return overlapping;
   }
   std::vector<bool> needed(map.nodes.size());
   for (const auto& h : pairs) needed[h.target] = needed[h.source] = true;
+  search.begin_stage("Preparing submaps", 25, 30, std::count(needed.begin(), needed.end(), true));
   std::vector<Points> normals(map.nodes.size());
   std::vector<Projection> projections(map.nodes.size());
   const int threads = std::max(1, search.threads);
@@ -80,15 +102,18 @@ std::vector<MissingLoop> detect_missing_loops(const LoopSnapshot& map, LoopSearc
     if (!needed[i] || search.cancel) continue;
     normals[i] = loops::normals(*map.nodes[i].cloud);
     projections[i] = project(map.nodes[i], normals[i]);
+    search.advance();
   }
-  std::atomic_int done{0};
+  if (search.cancel) return {};
+  search.begin_stage("Matching candidate pairs", 30, 60, pairs.size());
 #pragma omp parallel for schedule(dynamic) num_threads(threads)
   for (int k = 0; k < pairs.size(); ++k) {
     if (search.cancel) continue;
     correlate(map, projections, pairs[k]);
-    search.percent = 25 + 35 * ++done / pairs.size();
+    search.advance();
   }
   if (search.cancel) return {};
+  search.begin_stage("Selecting pairs for verification", 60, 60);
   std::stable_sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
   // Avoid spending the fine registration budget on near-duplicates.
   std::vector<Hypothesis> selected;
@@ -102,14 +127,15 @@ std::vector<MissingLoop> detect_missing_loops(const LoopSnapshot& map, LoopSearc
   }
   spdlog::info("Loop search: {} uncovered pairs, {} for verification", pairs.size(), selected.size());
   std::vector<std::optional<Match>> matches(selected.size());
-  done = 0;
+  search.begin_stage("Verifying pairs", 60, 99, selected.size());
 #pragma omp parallel for schedule(dynamic) num_threads(threads)
   for (int k = 0; k < selected.size(); ++k) {
     if (search.cancel) continue;
     matches[k] = verify(map, selected[k], normals, search);
-    search.percent = 60 + 39 * ++done / selected.size();
+    search.advance();
   }
   if (search.cancel) return {};
+  search.begin_stage("Grouping matches", 99, 99);
   std::vector<Match> sorted;
   for (const auto& match : matches) {
     if (match) sorted.push_back(*match);
@@ -144,7 +170,7 @@ std::vector<MissingLoop> detect_missing_loops(const LoopSnapshot& map, LoopSearc
   for (const auto& c : sorted) if (c.kind == LoopKind::Manual) append(c);
   for (const auto& c : overlapping) append(c);
   for (const auto& c : sorted) if (c.kind == LoopKind::Review) append(c);
-  search.percent = 100;
+  search.begin_stage("Done", 100, 100);
   return result;
 }
 

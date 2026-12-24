@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 #include <Eigen/Geometry>
 #include <gtsam_points/types/gaussian_voxelmap.hpp>
@@ -54,10 +56,28 @@ struct MissingLoop {
 };
 
 struct LoopSearch {
+  struct Progress {
+    std::string stage = "Preparing map snapshot";
+    std::size_t completed = 0;
+    std::size_t total = 0;
+    double percent = 0;
+  };
+
   std::atomic_bool cancel{false};
   std::atomic_int percent{0};
   double min_overlap = 0.2;
   int threads = 4;
+
+  // Read the stage and its counters together, including during parallel registration.
+  Progress progress() const;
+  void begin_stage(const char* stage, int first, int last, std::size_t total = 0);
+  void advance(std::size_t count = 1);
+
+private:
+  mutable std::mutex progress_mutex;
+  Progress current;
+  int first_percent = 0;
+  int last_percent = 0;
 };
 
 // No graph edits. Empty output on cancellation.
