@@ -16,7 +16,7 @@ public:
   void reset();
   void menu();
   void update(AsyncGlobalMapping& mapping, std::size_t revision, float min_overlap, bool busy);
-  std::optional<MissingLoop> draw();
+  std::optional<MissingLoop> draw(bool finding_overlaps);
 
 private:
   void invalidate();

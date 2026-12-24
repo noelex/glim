@@ -6,6 +6,7 @@
 #include <regex>
 #include <thread>
 #include <spdlog/spdlog.h>
+#include <glim/mapping/async_global_mapping.hpp>
 #include <glim/mapping/sub_map.hpp>
 #include <glim/mapping/callbacks.hpp>
 #include <glim/mapping/graph_edit.hpp>
@@ -343,19 +344,34 @@ void InteractiveViewer::drawable_selection() {
   }
 
   ImGui::Separator();
+  const auto overlap = overlap_status();
+  ImGui::BeginDisabled(overlap.busy());
   ImGui::DragFloat("Min overlap", &min_overlap, 0.01f, 0.01f, 1.0f);
   show_note("Minimum overlap ratio for finding overlapping submaps.");
+  ImGui::EndDisabled();
 
   const GraphEditState edit_state = current_graph_edit_state.load();
   const bool merge_pending = edit_state == GraphEditState::SESSION_MERGE_PENDING || needs_session_merge.load();
   const bool graph_editing = edit_state != GraphEditState::IDLE || needs_session_merge.load();
 
-  ImGui::BeginDisabled(merge_pending);
+  ImGui::BeginDisabled(overlap.busy() || merge_pending || (inspector->offline && submaps.empty()));
   if (ImGui::Button("Find overlapping submaps") || show_note("Find overlapping submaps and create matching cost factors between them.")) {
     logger->info("finding overlapping submaps...");
     GlobalMappingCallbacks::request_to_find_overlapping_submaps(min_overlap);
   }
   ImGui::EndDisabled();
+
+  if (overlap.busy()) {
+    ImGui::Text("%c %s", "|/-\\"[int(ImGui::GetTime() * 10) % 4], overlap.message.c_str());
+    if (overlap.total > 0) {
+      ImGui::ProgressBar(static_cast<float>(overlap.step) / overlap.total, ImVec2(-1, 6), "");
+    }
+  } else if (overlap.state == OverlapStatus::State::FINISHED) {
+    ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.65f, 1.0f), "%s", overlap.message.c_str());
+  } else if (overlap.state == OverlapStatus::State::FAILED) {
+    ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Overlap search failed");
+    ImGui::TextWrapped("%s", overlap.message.c_str());
+  }
 
   if (temporary_factor_count) {
     ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.2f, 1.0f), "Temporary merge constraints: %zu", temporary_factor_count);
@@ -425,6 +441,10 @@ void InteractiveViewer::drawable_selection() {
   ImGui::EndDisabled();
 
   ImGui::End();
+}
+
+OverlapStatus InteractiveViewer::overlap_status() const {
+  return {};
 }
 
 void InteractiveViewer::draw_continuous_optimization(bool graph_editing) {

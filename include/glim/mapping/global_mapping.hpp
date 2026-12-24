@@ -82,7 +82,7 @@ public:
   enum class RegistrationAction { REFINE, RESTORE_COARSE };
   using RefinementProgress = std::function<void(int step, int total, const std::string& message)>;
   /// Report the trial outcome only when Find commits the removal of all temporary merges.
-  std::optional<OptimizationPhase> find_overlapping_submaps(double min_overlap, const RefinementProgress& progress);
+  std::optional<OptimizationPhase> find_overlapping_submaps(double min_overlap, const RefinementProgress& progress, std::size_t* found = nullptr);
   /// Run the edit on a trial graph. Returns the number of changed VGICP factors.
   /// A valid edit is kept even if full checks exhaust their budget. In that
   /// case limit_reached reports that further optimization may be useful.
@@ -113,7 +113,8 @@ private:
 
   std::shared_ptr<gtsam::NonlinearFactorGraph> create_between_factors(int current) const;
   std::shared_ptr<gtsam::NonlinearFactorGraph> create_matching_cost_factors(int current) const;
-  gtsam::NonlinearFactorGraph create_overlapping_factors(const gtsam::Values& values, const gtsam::NonlinearFactorGraph& factors, double min_overlap) const;
+  gtsam::NonlinearFactorGraph create_overlapping_factors(
+    const gtsam::Values& values, const gtsam::NonlinearFactorGraph& factors, double min_overlap, const RefinementProgress& progress) const;
   bool can_save() const;
   gtsam::NonlinearFactorGraph copy_for_trial(const gtsam::NonlinearFactorGraph& graph) const;
   TrialISAM2Build optimize_registration_trial(const CandidateGraph& edited, OptimizationState& state, const RefinementProgress& progress) const;

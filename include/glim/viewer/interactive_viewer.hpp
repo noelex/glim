@@ -36,6 +36,7 @@ class SubmapInspector;
 class TrajectoryManager;
 class ManualLoopCloseModal;
 class BundleAdjustmentModal;
+struct OverlapStatus;
 
 class InteractiveViewer : public ExtensionModule {
 public:
@@ -58,6 +59,7 @@ protected:
   virtual void setup_ui() {}
   virtual void draw_continuous_optimization(bool graph_editing);
   virtual void draw_refinement_controls() {}
+  virtual OverlapStatus overlap_status() const;
 
   void invoke(const std::function<void()>& task);
   void drawable_selection();

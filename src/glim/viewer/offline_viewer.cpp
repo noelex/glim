@@ -70,6 +70,10 @@ void OfflineViewer::draw_continuous_optimization(bool graph_editing) {
   ImGui::EndDisabled();
 }
 
+OverlapStatus OfflineViewer::overlap_status() const {
+  return async_global_mapping ? async_global_mapping->overlap_status() : OverlapStatus{};
+}
+
 void OfflineViewer::draw_refinement_controls() {
   if (!refinement_enabled) {
     return;
@@ -308,10 +312,11 @@ void OfflineViewer::main_menu(LoopPanel& loops) {
 
   if (async_global_mapping && !start_close_map && !request_to_terminate) {
     inspector->geometry_panel();
-    const bool busy = graph_editing || progress_modal->is_running() ||
+    const bool finding_overlaps = overlap_status().busy();
+    const bool busy = finding_overlaps || graph_editing || progress_modal->is_running() ||
                       async_global_mapping->optimization_phase() != GlobalMapping::OptimizationPhase::STOPPED;
     loops.update(*async_global_mapping, inspector->graph_revision, min_overlap, busy);
-    if (const auto match = loops.draw()) {
+    if (const auto match = loops.draw(finding_overlaps)) {
       using gtsam::symbol_shorthand::X;
       const int a = match->target, b = match->source;
       if (!busy && a < submaps.size() && b < submaps.size() && !is_unavailable_submap(a) && !is_unavailable_submap(b)) {

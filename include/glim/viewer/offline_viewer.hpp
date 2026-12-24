@@ -24,6 +24,7 @@ private:
   virtual void setup_ui() override;
   void draw_continuous_optimization(bool graph_editing) override;
   void draw_refinement_controls() override;
+  OverlapStatus overlap_status() const override;
 
   void main_menu(LoopPanel& loops);
 

@@ -110,7 +110,8 @@ std::size_t LoopPanel::missing_count() const {
 
 void LoopPanel::menu() {
   std::string label = "Missing Loops ";
-  if (paused || requested) label += "...";
+  if (paused) label += "(paused)";
+  else if (requested) label += "...";
   else if (job) label += std::to_string(job->percent.load()) + "%";
   else if (!error.empty()) label += "!";
   else if (!snapshot) label += "(stopped)";
@@ -123,7 +124,7 @@ void LoopPanel::menu() {
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("Missing loops requiring manual alignment or Find overlapping submaps");
 }
 
-std::optional<MissingLoop> LoopPanel::draw() {
+std::optional<MissingLoop> LoopPanel::draw(bool finding_overlaps) {
   // Only closing the map re-arms the automatic notice. Empty scans and
   // review-only results leave it pending for a later graph revision.
   const bool first_notice = auto_open_pending && missing_count() > 0;
@@ -141,7 +142,7 @@ std::optional<MissingLoop> LoopPanel::draw() {
   }
 
   if (paused) {
-    ImGui::TextDisabled("Waiting for map edits or optimization to finish.");
+    ImGui::TextDisabled("%s", finding_overlaps ? "Waiting for the overlap search to finish." : "Waiting for map edits or optimization to finish.");
   } else if (requested || job) {
     if (ImGui::Button("Cancel")) {
       invalidate();

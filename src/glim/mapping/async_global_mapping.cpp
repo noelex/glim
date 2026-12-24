@@ -36,22 +36,53 @@ AsyncGlobalMapping::AsyncGlobalMapping(const std::shared_ptr<glim::GlobalMapping
     graph_requests.push_back([](GlobalMappingBase& map) { map.recover_graph(); });
   });
   find_overlaps_callback_id = GlobalMappingCallbacks::request_to_find_overlapping_submaps.add([this](double min_overlap) {
-    if (min_overlap > 0.0) {
-      graph_requests.push_back([this, min_overlap](GlobalMappingBase& map) {
-        if (auto* mapping = dynamic_cast<GlobalMapping*>(&map)) {
-          auto previous = optimization.load();
-          const auto phase = mapping->find_overlapping_submaps(min_overlap, {});
-          if (phase && !previous.running()) optimization.compare_exchange_strong(previous, {*phase});
-        } else {
-          map.find_overlapping_submaps(min_overlap);
-        }
-      });
-    }
+    if (!(min_overlap > 0.0)) return;
+    std::lock_guard<std::mutex> lock(overlap_mutex);
+    if (overlap.busy()) return;
+    graph_requests.push_back([this, min_overlap](GlobalMappingBase& map) { find_overlaps(map, min_overlap); });
+    overlap = {OverlapStatus::State::RUNNING, "Overlap search queued"};
   });
 
   kill_switch = false;
   end_of_sequence = false;
   thread = std::thread([this] { run(); });
+}
+
+OverlapStatus AsyncGlobalMapping::overlap_status() const {
+  std::lock_guard<std::mutex> lock(overlap_mutex);
+  return overlap;
+}
+
+void AsyncGlobalMapping::find_overlaps(GlobalMappingBase& map, double min_overlap) {
+  using State = OverlapStatus::State;
+  const auto publish = [this](OverlapStatus status) {
+    std::lock_guard<std::mutex> lock(overlap_mutex);
+    overlap = std::move(status);
+  };
+  try {
+    if (map.graph_edit_state() == GraphEditState::SESSION_MERGE_PENDING) {
+      publish({State::FAILED, "Merge sessions before searching"});
+      logger->warn("cannot find overlapping submaps before the pending session merge is created");
+      return;
+    }
+    if (auto* mapping = dynamic_cast<GlobalMapping*>(&map)) {
+      const auto progress = [&](int step, int total, const std::string& label) {
+        publish({State::RUNNING, label, step, total});
+      };
+      std::size_t found = 0;
+      auto previous = optimization.load();
+      const auto phase = mapping->find_overlapping_submaps(min_overlap, progress, &found);
+      if (phase && !previous.running()) optimization.compare_exchange_strong(previous, {*phase});
+      publish({State::FINISHED, "Done. " + std::to_string(found) + (found == 1 ? " new factor found" : " new factors found")});
+    } else {
+      publish({State::RUNNING, "Finding overlapping submaps"});
+      map.find_overlapping_submaps(min_overlap);
+      publish({State::FINISHED, "Overlap search complete"});
+    }
+  } catch (const std::exception& e) {
+    publish({State::FAILED, e.what()});
+    throw;
+  }
 }
 
 AsyncGlobalMapping::~AsyncGlobalMapping() {

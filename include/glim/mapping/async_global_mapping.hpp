@@ -4,6 +4,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <glim/mapping/global_mapping.hpp>
 #include <glim/util/concurrent_vector.hpp>
@@ -13,6 +14,15 @@ class logger;
 }
 
 namespace glim {
+
+struct OverlapStatus {
+  enum class State { IDLE, RUNNING, FINISHED, FAILED };
+  State state = State::IDLE;
+  std::string message;
+  int step = 0;
+  int total = 0;
+  bool busy() const { return state == State::RUNNING; }
+};
 
 /**
  * @brief Global mapping executor to wrap and asynchronously run a global mapping object
@@ -91,6 +101,9 @@ public:
   }
   bool optimization_limit_reached() const { return optimization.load().phase == GlobalMapping::OptimizationPhase::LIMIT_REACHED; }
 
+  /// Includes queued work and merge trials. Reading progress never locks the graph.
+  OverlapStatus overlap_status() const;
+
   /// Queue a read-only preview alongside other graph edits.
   std::future<GraphConnectivity> preview_pruning(const std::vector<SubmapRange>& ranges);
   std::future<std::shared_ptr<const LoopSnapshot>> loop_snapshot();
@@ -111,6 +124,7 @@ public:
 private:
   void run();
   void apply_graph_requests();
+  void find_overlaps(GlobalMappingBase& map, double min_overlap);
 
 private:
   std::atomic_bool kill_switch;      ///< Flag to stop the thread immediately (Hard kill switch)
@@ -126,6 +140,8 @@ private:
   int optimization_interval;
   std::atomic<GlobalMapping::OptimizationState> optimization{GlobalMapping::OptimizationState{}};
   std::atomic_bool optimize_pending{false};
+  mutable std::mutex overlap_mutex;
+  OverlapStatus overlap;
   ConcurrentVector<std::function<void(GlobalMappingBase&)>> graph_requests;
 
   std::mutex global_mapping_mutex;

@@ -581,16 +581,21 @@ void GlobalMapping::find_overlapping_submaps(double min_overlap) {
   find_overlapping_submaps(min_overlap, {});
 }
 
-std::optional<GlobalMapping::OptimizationPhase> GlobalMapping::find_overlapping_submaps(double min_overlap, const RefinementProgress& progress) {
+std::optional<GlobalMapping::OptimizationPhase> GlobalMapping::find_overlapping_submaps(
+  double min_overlap, const RefinementProgress& progress, std::size_t* found) {
+  if (found) *found = 0;
   if (edit_state == GraphEditState::SESSION_MERGE_PENDING) {
     logger->warn("cannot find overlapping submaps before the pending session merge is created");
     return {};
   }
 
+  if (progress) progress(0, 0, "Preparing overlap search");
   auto factors = edit_state == GraphEditState::CANDIDATE_EDITING
-                   ? create_overlapping_factors(candidate->values, candidate->factors, min_overlap)
-                   : create_overlapping_factors(isam2->calculateEstimate(), isam2->getFactorsUnsafe(), min_overlap);
+                   ? create_overlapping_factors(candidate->values, candidate->factors, min_overlap, progress)
+                   : create_overlapping_factors(isam2->calculateEstimate(), isam2->getFactorsUnsafe(), min_overlap, progress);
+  if (found) *found = factors.size();
   logger->info("new overlapping {} factors found", factors.size());
+  if (progress && !factors.empty()) progress(0, 0, "Applying " + std::to_string(factors.size()) + " overlap factors");
   add_graph_factors(factors);
 
   // Retry even without new overlaps: a manual loop may now connect the maps.
@@ -608,11 +613,13 @@ std::optional<GlobalMapping::OptimizationPhase> GlobalMapping::find_overlapping_
   OptimizationState state{Phase::INCREMENTAL};
   try {
     // Keep new overlaps on the live graph even if removing the merges fails.
+    if (progress) progress(0, 0, "Preparing merge trial");
     edited.values = isam2->calculateEstimate();
     edited.factors = copy_for_trial(graph);
     auto& trial_factors = edited.factors;
     trial_factors.erase(std::remove_if(trial_factors.begin(), trial_factors.end(), is_temporary_merge), trial_factors.end());
     trial = optimize_registration_trial(edited, state, progress);
+    if (progress) progress(0, 0, "Checking merge support");
     if (!has_merge_support(trial_factors, trial.estimate, submaps, subsampled_submaps)) {
       throw std::runtime_error("insufficient fine registration support between sessions");
     }
@@ -621,6 +628,7 @@ std::optional<GlobalMapping::OptimizationPhase> GlobalMapping::find_overlapping_
     return {};
   }
 
+  if (progress) progress(0, 0, "Applying merge");
   apply_registration_trial(edited, std::move(trial));
   logger->info("Removed all {} temporary merge constraints", count);
   if (state.phase == Phase::LIMIT_REACHED) {
@@ -629,7 +637,8 @@ std::optional<GlobalMapping::OptimizationPhase> GlobalMapping::find_overlapping_
   return state.phase;
 }
 
-gtsam::NonlinearFactorGraph GlobalMapping::create_overlapping_factors(const gtsam::Values& values, const gtsam::NonlinearFactorGraph& factors, double min_overlap) const {
+gtsam::NonlinearFactorGraph GlobalMapping::create_overlapping_factors(
+  const gtsam::Values& values, const gtsam::NonlinearFactorGraph& factors, double min_overlap, const RefinementProgress& progress) const {
   gtsam::NonlinearFactorGraph overlapping_factors;
   if (submaps.empty()) {
     return overlapping_factors;
@@ -643,8 +652,12 @@ gtsam::NonlinearFactorGraph GlobalMapping::create_overlapping_factors(const gtsa
     existing_factor_pairs.emplace(first, second, 0);
   }
 
+  const auto report_scan = [&](int scanned) {
+    if (progress) progress(scanned, submaps.size(), "Scanning submaps  " + std::to_string(scanned) + " / " + std::to_string(submaps.size()));
+  };
   double squared_max_implicit_loop_distance = params.max_implicit_loop_distance * params.max_implicit_loop_distance;
   for (int i = 0; i < submaps.size(); i++) {
+    report_scan(i);
     if (!values.exists(X(i))) {
       continue;
     }
@@ -684,6 +697,7 @@ gtsam::NonlinearFactorGraph GlobalMapping::create_overlapping_factors(const gtsa
     }
   }
 
+  report_scan(submaps.size());
   return overlapping_factors;
 }
 
