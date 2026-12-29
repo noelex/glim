@@ -1,5 +1,6 @@
 #include <glim/odometry/odometry_estimation_gpu.hpp>
 #include <glim/odometry/odometry_health.hpp>
+#include <glim/odometry/scan_matching_weight.hpp>
 #include <glim/odometry/scan_geometry.hpp>
 
 #include <algorithm>
@@ -43,9 +44,13 @@ namespace {
 // Keep just the source translation block of the last GPU reduction. The
 // optimizer consumes the full result, so reading it later would require a
 // second registration pass. Re-linearizing the same pair replaces its sample.
-class OdometryVGICP : public gtsam_points::IntegratedVGICPFactorGPU {
+class OdometryVGICP : public gtsam_points::IntegratedVGICPFactorGPU, public ScanMatchingWeight {
 public:
   using IntegratedVGICPFactorGPU::IntegratedVGICPFactorGPU;
+
+  gtsam::GaussianFactor::shared_ptr linearize(const gtsam::Values& values) const override {
+    return scale_linearization(IntegratedVGICPFactorGPU::linearize(values), values, vertical);
+  }
 
   void store_linearized(const void* output) override {
     IntegratedVGICPFactorGPU::store_linearized(output);
@@ -54,6 +59,7 @@ public:
     matches = system.num_inliers;
   }
 
+  Eigen::Vector3d vertical = Eigen::Vector3d::UnitZ();
   Eigen::Matrix3f translation = Eigen::Matrix3f::Zero();
   int matches = 0;
 };
@@ -188,7 +194,8 @@ gtsam::NonlinearFactorGraph OdometryEstimationGPU::create_factors(const int curr
     return gtsam::NonlinearFactorGraph();
   }
 
-  const auto create_binary_factor = [this](
+  const Eigen::Vector3d vertical = imu_integration->integrated_measurements().p().n_gravity.normalized();
+  const auto create_binary_factor = [this, &vertical](
                                       gtsam::NonlinearFactorGraph& factors,
                                       gtsam::Key target_key,
                                       gtsam::Key source_key,
@@ -200,12 +207,13 @@ gtsam::NonlinearFactorGraph OdometryEstimationGPU::create_factors(const int curr
 
     for (const auto& voxelmap : target->voxelmaps) {
       auto factor = gtsam::make_shared<OdometryVGICP>(target_key, source_key, voxelmap, source->frame, stream, buffer);
+      factor->vertical = vertical;
       factor->set_enable_surface_validation(true);
       factors.add(factor);
     }
   };
 
-  const auto create_unary_factor = [this](
+  const auto create_unary_factor = [this, &vertical](
                                      gtsam::NonlinearFactorGraph& factors,
                                      const gtsam::Pose3& fixed_target_pose,
                                      gtsam::Key source_key,
@@ -217,6 +225,7 @@ gtsam::NonlinearFactorGraph OdometryEstimationGPU::create_factors(const int curr
 
     for (const auto& voxelmap : target->voxelmaps) {
       auto factor = gtsam::make_shared<OdometryVGICP>(fixed_target_pose, source_key, voxelmap, source->frame, stream, buffer);
+      factor->vertical = vertical;
       factor->set_enable_surface_validation(true);
       factors.add(factor);
     }

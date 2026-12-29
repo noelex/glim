@@ -83,6 +83,7 @@ add_library(glim SHARED
   src/glim/odometry/callbacks.cpp
   src/glim/odometry/estimation_frame.cpp
   src/glim/odometry/scan_geometry.cpp
+  src/glim/odometry/scan_matching_weight.cpp
   src/glim/odometry/initial_state_estimation.cpp
   src/glim/odometry/loose_initial_state_estimation.cpp
   src/glim/odometry/robust_initial_state_estimation.cpp
@@ -306,6 +307,8 @@ if(DEFINED ENV{ROS_VERSION})
       target_link_libraries(offline_optimizer_test glim)
       ament_add_gtest(scan_geometry_test test/scan_geometry_test.cpp)
       target_link_libraries(scan_geometry_test glim)
+      ament_add_gtest(scan_matching_weight_test test/scan_matching_weight_test.cpp)
+      target_link_libraries(scan_matching_weight_test glim)
       ament_add_gtest(submap_keyframe_test test/submap_keyframe_test.cpp)
       target_link_libraries(submap_keyframe_test glim)
       ament_add_gtest(submap_convergence_test test/submap_convergence_test.cpp)
