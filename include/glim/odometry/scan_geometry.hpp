@@ -19,6 +19,8 @@ struct ScanGeometry {
   static ScanGeometry compute(const EstimationFrame& frame, const Eigen::Vector3d& down);
   int normal_count() const;
   Eigen::Vector2d horizontal_eigenvalues() const;
+  // Weak translation axis in the leveled plane, undefined for an isotropic scan.
+  std::optional<Eigen::Vector2d> weak_horizontal_direction() const;
 };
 
 // Live only. Strength is averaged over matches in units of a planar tangent.

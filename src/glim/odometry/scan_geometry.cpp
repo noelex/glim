@@ -44,6 +44,14 @@ Eigen::Vector2d ScanGeometry::horizontal_eigenvalues() const {
   return Eigen::Vector2d(std::max(0.0, xx + yy - delta), xx + yy + delta) / (2.0 * std::max(1, normal_count()));
 }
 
+std::optional<Eigen::Vector2d> ScanGeometry::weak_horizontal_direction() const {
+  const double xx = upper[15], xy = upper[16], yy = upper[18];
+  if (xx == yy && xy == 0.) return std::nullopt;
+  // The larger eigenvalue is along theta. Its perpendicular is the weak axis.
+  const double theta = 0.5 * std::atan2(2. * xy, xx - yy);
+  return Eigen::Vector2d(-std::sin(theta), std::cos(theta));
+}
+
 std::optional<HorizontalConstraints> HorizontalConstraints::compute(
   const ScanGeometry& scan,
   const Eigen::Matrix2d& horizontal_hessian,

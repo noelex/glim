@@ -55,6 +55,14 @@ TEST(ScanGeometry, NormalizedHorizontalSpectrumIncludesOffDiagonal) {
   EXPECT_TRUE(ScanGeometry{}.horizontal_eigenvalues().isZero());
 }
 
+TEST(ScanGeometry, WeakDirectionFollowsTheSmallerEigenvalue) {
+  const auto axis = sample(150, 150, 700, -140).weak_horizontal_direction();
+  ASSERT_TRUE(axis);
+  EXPECT_NEAR(std::abs(axis->dot(Eigen::Vector2d(1, 1).normalized())), 1., 1e-12);
+  EXPECT_FALSE(normal.weak_horizontal_direction());
+  EXPECT_FALSE(ScanGeometry{}.weak_horizontal_direction());
+}
+
 TEST(HorizontalConstraints, FlatGroundIsOneTangentUnitOnBothAxes) {
   const auto axes = HorizontalConstraints::compute(sample(0, 0, 1000), 500 * Eigen::Matrix2d::Identity(), 1000, {0.001, 1, 1});
   ASSERT_TRUE(axes);
